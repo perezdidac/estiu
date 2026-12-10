@@ -992,6 +992,8 @@ const Game = {
         const modes = ['AUTO', 'HIGH', 'MED', 'LOW'];
         const idx = modes.indexOf(this.graphicsQuality || 'AUTO');
         this.graphicsQuality = modes[(idx + 1) % modes.length];
+        this._autoLodBias = 0;
+        this._emaFrameMs = 12;
         this.updateDebugUI();
         const labels = {
             AUTO: '⚙️ GRAPHICS: AUTO (ZOOM-ADAPTIVE LOD)',
@@ -4139,8 +4141,16 @@ const Game = {
             `DESTINATION: ${this.currentDestName}<br><span style="font-size:0.7em; color:#cbd5e0">${this.currentDestDesc}</span><br>CHILL: ${Math.floor(this.chill)}% (+${chillScore})<br>TIME BONUS: +${timeBonus}${multiplierText}<br>-----------------<br><span style="color:#63b3ed; font-size:1.5em">SCORE: ${this.score}</span>`;
     },
 
-    loop() {
-        requestAnimationFrame(() => this.loop());
+    _lastFrameTime: null,
+    _simAccumulator: 0,
+    _simTickCount: 0,
+    _renderFrameCount: 0,
+    _emaFrameMs: 12,
+    _autoLodBias: 0,
+    _lastTimerStr: '',
+
+    stepSimulation() {
+        this._simTickCount = (this._simTickCount + 1) & 0x7fffffff;
 
         if (this.state === 'PLAYING') {
             if (this.godMode) {
@@ -4153,7 +4163,12 @@ const Game = {
 
             const m = Math.floor(remaining / 60).toString().padStart(2, '0');
             const s = Math.floor(remaining % 60).toString().padStart(2, '0');
-            document.getElementById('timer-display').innerText = `${m}:${s}`;
+            const timerStr = `${m}:${s}`;
+            if (timerStr !== this._lastTimerStr) {
+                this._lastTimerStr = timerStr;
+                const timerEl = document.getElementById('timer-display');
+                if (timerEl) timerEl.innerText = timerStr;
+            }
 
             if (!this.godMode && remaining <= 0) {
                 this.loseLife("OUT OF TIME!");
@@ -4233,10 +4248,13 @@ const Game = {
                     }
                 }
 
-                this.updateHUD();
+                // Throttle routine HUD DOM writes to 10 Hz (event-driven updates still run immediately)
+                if ((this._simTickCount % 6) === 0) {
+                    this.updateHUD();
+                }
             }
         } else if (!this.map || this.map.length === 0) {
-            return;
+            return false;
         }
 
         // Update Traffic Signals (2-Phase & 3-Phase Diagonal Protected Cycles) & Stop-Sign Turn-Taking Queues
@@ -4751,6 +4769,47 @@ const Game = {
             }
         }
 
+        return true;
+    },
+
+    loop(now) {
+        requestAnimationFrame((ts) => this.loop(ts));
+
+        // Fixed-Timestep 60 Hz Simulation Accumulator:
+        // - Locks physics, traffic, and timers to exact 60 Hz across 60/120/144/240 Hz displays
+        // - Skips redundant zero-step renders on 120/144 Hz screens (cutting GPU/CPU work in half!)
+        // - Preserves synchronous 1-step+1-render behavior when called directly without a timestamp
+        const FIXED_DT = 1000 / 60;
+        let steps = 0;
+        if (typeof now === 'number' && Number.isFinite(now)) {
+            if (this._lastFrameTime === null) {
+                this._lastFrameTime = now;
+                steps = 1;
+            } else {
+                const dt = Math.min(50, Math.max(0, now - this._lastFrameTime));
+                this._lastFrameTime = now;
+                this._simAccumulator += dt;
+                const MAX_STEPS = 2;
+                while (this._simAccumulator >= FIXED_DT - 0.5 && steps < MAX_STEPS) {
+                    this._simAccumulator -= FIXED_DT;
+                    steps++;
+                }
+                if (this._simAccumulator > FIXED_DT * MAX_STEPS) {
+                    this._simAccumulator = 0;
+                }
+                // On 120/144 Hz displays, skip redrawing identical world state between 60 Hz ticks
+                if (steps === 0) return;
+            }
+        } else {
+            steps = 1;
+        }
+
+        const frameStartMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+
+        for (let s = 0; s < steps; s++) {
+            if (!this.stepSimulation()) return;
+        }
+
         // Camera Update (Supports Speed-Adaptive Look-Ahead, Constant Camera Height Relative to Car, Free Cam Panning, Zoom, Pitch Tilt & Screen Shake)
         const centerX = this.canvas.width / 2;
         const centerY = this.canvas.height / 2;
@@ -4761,7 +4820,10 @@ const Game = {
         if (gfxMode === 'HIGH') this.renderLod = 0;
         else if (gfxMode === 'MED') this.renderLod = 1;
         else if (gfxMode === 'LOW') this.renderLod = 2;
-        else this.renderLod = minScale < 0.52 ? 2 : (minScale < 0.74 ? 1 : 0);
+        else {
+            const zoomLod = minScale < 0.52 ? 2 : (minScale < 0.74 ? 1 : 0);
+            this.renderLod = Math.min(2, zoomLod + (this._autoLodBias || 0));
+        }
         const lod = this.renderLod;
 
         if (this.state === 'MENU') {
@@ -6447,7 +6509,23 @@ const Game = {
             this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
         }
 
-        // Update Ballard GPS Minimap
-        this.drawMinimap();
+        // Update Ballard GPS Minimap at ~20 Hz (every 3rd rendered frame) for smoother main-canvas FPS
+        this._renderFrameCount = ((this._renderFrameCount || 0) + 1) & 0x7fffffff;
+        if ((this._renderFrameCount % 3) === 0 || this._renderFrameCount === 1) {
+            this.drawMinimap();
+        }
+
+        // Dynamic Frame-Time Auto-LOD Guard: keeps slower GPUs/phones locked near 60 FPS in AUTO mode
+        if (frameStartMs > 0 && (this.graphicsQuality || 'AUTO') === 'AUTO') {
+            const frameMs = performance.now() - frameStartMs;
+            this._emaFrameMs = this._emaFrameMs * 0.92 + frameMs * 0.08;
+            if (this._emaFrameMs > 20 && this._autoLodBias < 2) {
+                this._autoLodBias++;
+                this._emaFrameMs = 15;
+            } else if (this._emaFrameMs < 9.5 && this._autoLodBias > 0) {
+                this._autoLodBias--;
+                this._emaFrameMs = 13;
+            }
+        }
     }
 };
