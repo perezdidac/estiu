@@ -117,6 +117,7 @@ const files = [
     'd:/dev/estiu/js/utils.js',
     'd:/dev/estiu/js/systems/audio.js',
     'd:/dev/estiu/js/systems/draw.js',
+    'd:/dev/estiu/js/systems/chunkCache.js',
     'd:/dev/estiu/js/osmBuildings.js',
     'd:/dev/estiu/js/entities/props.js',
     'd:/dev/estiu/js/entities/car.js',

@@ -106,6 +106,7 @@
                             <button class="radio-btn" onclick="Game.toggleWeatherDebug()" title="Toggle Rainy vs Sunny Weather">🌧️ WEATHER</button>
                             <button class="radio-btn" onclick="Game.cycleTimeOfDayDebug()" title="Cycle Morning / Afternoon / Sunset / Night">🕒 TIME</button>
                             <button class="radio-btn" id="dbg-traffic-btn" onclick="Game.cycleTrafficDebug()" title="Cycle Traffic Density">🚗 TRAF: 100%</button>
+                            <button class="radio-btn" id="dbg-gfx-btn" onclick="Game.cycleGraphicsQuality()" title="Cycle Graphics Detail (AUTO / HIGH / MED / LOW)">⚙️ GFX: AUTO</button>
                             <button class="radio-btn" onclick="Game.pickNewDestinationDebug()" title="Pick a New Ballard Errand">⏭️ NEW ERRAND</button>
                         </div>
                     </div>
@@ -366,6 +367,7 @@
     <script src="js/utils.js"></script>
     <script src="js/systems/audio.js"></script>
     <script src="js/systems/draw.js"></script>
+    <script src="js/systems/chunkCache.js"></script>
     <script src="js/osmBuildings.js"></script>
     <script src="js/entities/props.js"></script>
     <script src="js/entities/car.js"></script>

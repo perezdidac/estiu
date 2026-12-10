@@ -1,5 +1,74 @@
 const Draw = {
     _shadeCache: new Map(),
+    _parkedSpriteCache: new Map(),
+    _spriteSupported: null,
+    _canBakeSprites() {
+        if (this._spriteSupported !== null) return this._spriteSupported;
+        try {
+            if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+                this._spriteSupported = false;
+                return false;
+            }
+            const c1 = document.createElement('canvas');
+            const c2 = document.createElement('canvas');
+            this._spriteSupported = Boolean(c1 && c2 && c1 !== c2 && c1.getContext && c1.getContext('2d'));
+        } catch (e) {
+            this._spriteSupported = false;
+        }
+        return this._spriteSupported;
+    },
+    getParkedCarSprite(color, vehicleId) {
+        if (!this._canBakeSprites()) return null;
+        const key = (color || '#4a5568') + '|' + (vehicleId || '');
+        let sprite = this._parkedSpriteCache.get(key);
+        if (sprite) return sprite;
+
+        sprite = document.createElement('canvas');
+        sprite.width = 36;
+        sprite.height = 52;
+        const sctx = sprite.getContext('2d');
+        sctx.translate(18, 26);
+
+        // Ground shadow
+        sctx.fillStyle = 'rgba(0, 0, 0, 0.36)';
+        sctx.fillRect(-11, -19, 27, 43);
+
+        // Lower chassis skirt & tires
+        sctx.fillStyle = this.shadeHex(color, -28);
+        sctx.fillRect(-12.5, -20.5, 25, 41);
+
+        // Main body deck
+        sctx.fillStyle = color;
+        sctx.fillRect(-12, -20, 24, 40);
+
+        // Tinted greenhouse & front windshield reflection
+        sctx.fillStyle = '#0f172a';
+        sctx.fillRect(-10, -11, 20, 24);
+        sctx.fillStyle = '#334155';
+        sctx.fillRect(-8.5, -9.5, 17, 5.5);
+
+        // Elevated cabin roof highlight
+        sctx.fillStyle = this.shadeHex(color, 12);
+        sctx.fillRect(-8.5, -4.5, 17, 13);
+
+        // Optional roof rack / hatch accent
+        if (vehicleId === 'SUBARU') {
+            sctx.fillStyle = '#1e293b';
+            sctx.fillRect(-8, -2, 16, 2);
+            sctx.fillRect(-8, 5, 16, 2);
+        } else if (vehicleId === 'PRIUS') {
+            sctx.fillStyle = '#0f172a';
+            sctx.fillRect(-6, -2, 12, 8);
+        }
+
+        // Unlit taillights
+        sctx.fillStyle = '#450a0a';
+        sctx.fillRect(-10, 18, 6, 2.5);
+        sctx.fillRect(4, 18, 6, 2.5);
+
+        this._parkedSpriteCache.set(key, sprite);
+        return sprite;
+    },
     shadeHex(hex, percent) {
         if (!hex || hex[0] !== '#') return hex || '#4a5568';
         if (percent === 0) return hex;
@@ -26,9 +95,29 @@ const Draw = {
     },
 
     car: (ctx, x, y, angle, color, lightsOn, hazardOn, braking = false, chill = 100, isPlayer = false, vehicleId = null, carType = 'NORMAL', dynamics = null) => {
+        const dyn = dynamics || {};
+        // Ultra-fast pre-baked sprite blit for curbside parked cars (1 drawImage call, zero Projection3D/trig overhead!)
+        if (dyn.isParked) {
+            const sprite = Draw.getParkedCarSprite(color, vehicleId);
+            if (sprite) {
+                ctx.save();
+                ctx.translate(x, y);
+                ctx.rotate(angle);
+                ctx.drawImage(sprite, -18, -26);
+                if (hazardOn && (Math.floor(Date.now() / 220) % 2 === 0)) {
+                    ctx.fillStyle = '#f59e0b';
+                    ctx.fillRect(-11, -20.5, 4, 2.5);
+                    ctx.fillRect(7, -20.5, 4, 2.5);
+                    ctx.fillRect(-11, 18, 4, 2.5);
+                    ctx.fillRect(7, 18, 4, 2.5);
+                }
+                ctx.restore();
+                return;
+            }
+        }
+
         const centerX = ctx.canvas.width / 2;
         const centerY = ctx.canvas.height / 2;
-        const dyn = dynamics || {};
         const steerAngle = dyn.steerAngle || 0;
         const turnSignal = dyn.turnSignal || 0;
         const reversing = Boolean(dyn.reversing);
@@ -233,6 +322,18 @@ const Draw = {
         // 3D EXTRUDED PASSENGER CAR (SUBARU, VOLVO, PRIUS, COUPE & AI CARS)
         // =====================================================================
         if (dyn.isParked) {
+            const lod = (typeof Game !== 'undefined') ? (Game.renderLod || 0) : 0;
+            if (lod >= 1) {
+                // Ultra-fast LOD parked car (3 rects, zero shadeHex calls)
+                ctx.fillStyle = 'rgba(0,0,0,0.32)';
+                ctx.fillRect(-13 + shLocalX * 0.5, -21 + shLocalY * 0.5, 27, 43);
+                ctx.fillStyle = color;
+                ctx.fillRect(-12, -20, 24, 40);
+                ctx.fillStyle = '#0f172a';
+                ctx.fillRect(-9, -10, 18, 22);
+                ctx.restore();
+                return;
+            }
             // Fast-path 3D extruded curbside parked car (zero nested save/restore or roundRect path overhead)
             const bx = roofLocalX * 0.38;
             const by = roofLocalY * 0.38;
@@ -512,6 +613,19 @@ const Draw = {
 
     // 3D Layered PNW Douglas Fir / Cedar Tree with Directional Cast Shadow, Wind Sway & Camera-Relative Terrain Height
     tree: (ctx, x, y, localElevM) => {
+        const lod = (typeof Game !== 'undefined') ? (Game.renderLod || 0) : 0;
+        if (lod >= 1) {
+            // Fast LOD tree (2 circles, zero Projection3D calls)
+            ctx.fillStyle = 'rgba(0,0,0,0.22)';
+            ctx.beginPath();
+            ctx.arc(x + 4, y + 4, 12, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#276749';
+            ctx.beginPath();
+            ctx.arc(x, y - 4, 11.5, 0, Math.PI * 2);
+            ctx.fill();
+            return;
+        }
         const centerX = ctx.canvas.width / 2;
         const centerY = ctx.canvas.height / 2;
         const sway = Math.sin(Date.now() / 750 + x * 0.03 + y * 0.02) * 1.6;
@@ -691,6 +805,14 @@ const Draw = {
 
     // 3D Seattle Boulevard Street Tree (Cherry Blossom, Autumn Maple, or Pacific NW Green)
     streetTree: (ctx, x, y, variant = 0, localElevM) => {
+        const lod = (typeof Game !== 'undefined') ? (Game.renderLod || 0) : 0;
+        if (lod >= 1) {
+            ctx.fillStyle = (variant % 4 === 3) ? '#b83280' : ((variant % 4 === 2) ? '#9b2c2c' : '#276749');
+            ctx.beginPath();
+            ctx.arc(x, y - 2, 7.2, 0, Math.PI * 2);
+            ctx.fill();
+            return;
+        }
         const centerX = ctx.canvas.width / 2;
         const centerY = ctx.canvas.height / 2;
         const sway = Math.sin(Date.now() / 680 + variant * 0.7) * 1.1;

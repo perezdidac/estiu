@@ -522,6 +522,8 @@ const Game = {
     screenShake: 0,
     timeOfDay: 0,
     zoom: 1.0,
+    graphicsQuality: 'AUTO',
+    renderLod: 0,
     camTiltDeg: 10,
     camPitch: 1.0,
     freeCam: false,
@@ -842,6 +844,13 @@ const Game = {
         if (trBtn) {
             trBtn.innerText = `🚗 TRAF: ${Math.round(this.trafficMult * 100)}%`;
         }
+
+        const gfxBtn = document.getElementById('dbg-gfx-btn');
+        if (gfxBtn) {
+            gfxBtn.innerText = `⚙️ GFX: ${this.graphicsQuality || 'AUTO'}`;
+            if ((this.graphicsQuality || 'AUTO') !== 'AUTO') gfxBtn.classList.add('active');
+            else gfxBtn.classList.remove('active');
+        }
     },
 
     setZoom(val) {
@@ -977,6 +986,21 @@ const Game = {
         }
         this.updateDebugUI();
         this.showNotification(`🚗 TRAFFIC DENSITY: ${Math.round(this.trafficMult * 100)}% (${this.maxCars} CARS)`, '#ecc94b');
+    },
+
+    cycleGraphicsQuality() {
+        const modes = ['AUTO', 'HIGH', 'MED', 'LOW'];
+        const idx = modes.indexOf(this.graphicsQuality || 'AUTO');
+        this.graphicsQuality = modes[(idx + 1) % modes.length];
+        this.updateDebugUI();
+        const labels = {
+            AUTO: '⚙️ GRAPHICS: AUTO (ZOOM-ADAPTIVE LOD)',
+            HIGH: '⚙️ GRAPHICS: HIGH (FULL DETAIL)',
+            MED: '⚙️ GRAPHICS: MEDIUM (BALANCED)',
+            LOW: '⚙️ GRAPHICS: LOW (MAX FPS)'
+        };
+        this.showNotification(labels[this.graphicsQuality], '#38bdf8');
+        return this.graphicsQuality;
     },
 
     rebuildEntityGrid() {
@@ -2619,6 +2643,10 @@ const Game = {
                 }
             }
             r._dashSegments = segs;
+        }
+        this._mapGenId = (this._mapGenId || 0) + 1;
+        if (typeof ChunkCache !== 'undefined') {
+            ChunkCache.invalidate(this._mapGenId);
         }
     },
 
@@ -4728,6 +4756,13 @@ const Game = {
         const centerY = this.canvas.height / 2;
         const effScaleX = this.zoom || 1.0;
         const effScaleY = (this.zoom || 1.0) * (this.camPitch || 1.0);
+        const minScale = Math.min(effScaleX, effScaleY);
+        const gfxMode = this.graphicsQuality || 'AUTO';
+        if (gfxMode === 'HIGH') this.renderLod = 0;
+        else if (gfxMode === 'MED') this.renderLod = 1;
+        else if (gfxMode === 'LOW') this.renderLod = 2;
+        else this.renderLod = minScale < 0.52 ? 2 : (minScale < 0.74 ? 1 : 0);
+        const lod = this.renderLod;
 
         if (this.state === 'MENU') {
             // Gentle Golden-Hour aerial glide across Historic Ballard Ave, Market St & Bergen Place
@@ -4812,180 +4847,88 @@ const Game = {
         const endR = Math.min(MAP_H - 1, Math.ceil((cy + vMaxY) / TILE_SIZE) + 2);
 
         // =====================================================================
-        // LAYER 1: BASE GROUND, SALMON BAY WATER, PARKS & PARCEL BACKYARDS/LOTS
+        // LAYERS 1–4 (STATIC): LRU OFFSCREEN CHUNK CACHE (6x6 tiles = 720x720px)
+        // Blits ground, parks turf, Building.drawLot, roads, lane markings, curbs,
+        // concrete joints, manholes, parking stalls, potholes & street stencils
+        // in ~9-24 drawImage() calls at 60 FPS even when zoomed all the way out!
         // =====================================================================
-        for (let r = startR; r <= endR; r++) {
-            for (let c = startC; c <= endC; c++) {
-                const tile = this.map[r][c];
-                const x = c * TILE_SIZE - cx;
-                const y = r * TILE_SIZE - cy;
+        const diagRoads = this.diagRoads || MapData.roads.filter(r => r.x1 !== r.x2 && r.y1 !== r.y2);
 
-                if (this.waterGrid[r] && this.waterGrid[r][c]) {
-                    // Puget Sound, Shilshole Bay & Salmon Bay Water
-                    this.ctx.fillStyle = this.isRainy ? '#1a365d' : '#2b6cb0';
-                    this.ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
-                    const waveOffset = Math.sin(Date.now() / 600 + c * 0.7 + r * 0.5) * 6;
-                    this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
-                    this.ctx.lineWidth = 2;
-                    this.ctx.beginPath();
-                    this.ctx.moveTo(x + 20 + waveOffset, y + 35);
-                    this.ctx.lineTo(x + 55 + waveOffset, y + 35);
-                    this.ctx.moveTo(x + 55 - waveOffset, y + 85);
-                    this.ctx.lineTo(x + 95 - waveOffset, y + 85);
-                    this.ctx.stroke();
-
-                    // Shilshole Bay Marina Floating Wooden Docks & Finger Piers (along Seaview Ave NW)
-                    if (c === 4 && r >= 40 && r <= 76 && r % 2 === 0) {
-                        this.ctx.fillStyle = '#8b6f4e';
-                        this.ctx.fillRect(x + 8, y + 52, TILE_SIZE - 8, 12);
-                        this.ctx.fillStyle = '#a0825e';
-                        this.ctx.fillRect(x + 10, y + 54, TILE_SIZE - 10, 8);
-                        // Finger slips extending from the main marina pier
-                        for (let s = 22; s < TILE_SIZE - 16; s += 34) {
-                            this.ctx.fillStyle = '#8b6f4e';
-                            this.ctx.fillRect(x + s, y + 24, 6, 28);
-                            this.ctx.fillRect(x + s, y + 64, 6, 28);
+        // Collect visible intersections once per frame from spatial intersectionGrid
+        const visibleIntersections = [];
+        this._visInterStamp = ((this._visInterStamp || 0) + 1) & 0x7fffffff;
+        const stamp = this._visInterStamp;
+        if (this.intersectionGrid && this.intersectionGrid.length > 0) {
+            const ir0 = Math.max(0, startR - 1);
+            const ir1 = Math.min(MAP_H - 1, endR + 1);
+            const ic0 = Math.max(0, startC - 1);
+            const ic1 = Math.min(MAP_W - 1, endC + 1);
+            for (let r = ir0; r <= ir1; r++) {
+                const iRow = this.intersectionGrid[r];
+                if (!iRow) continue;
+                for (let c = ic0; c <= ic1; c++) {
+                    const cell = iRow[c];
+                    if (cell && cell.length > 0) {
+                        for (let k = 0; k < cell.length; k++) {
+                            const inter = cell[k];
+                            if (inter._visStamp !== stamp) {
+                                inter._visStamp = stamp;
+                                visibleIntersections.push(inter);
+                            }
                         }
-                    } else if (c === 1 && r >= 38 && r <= 78) {
-                        // Shilshole Bay Marina Rock Breakwater Wall
-                        this.ctx.fillStyle = '#64748b';
-                        this.ctx.fillRect(x + 44, y, 22, TILE_SIZE);
-                        this.ctx.fillStyle = '#94a3b8';
-                        this.ctx.fillRect(x + 48, y + 4, 14, TILE_SIZE - 8);
                     }
-                } else if (this.beachGrid && this.beachGrid[r] && this.beachGrid[r][c]) {
-                    // Golden Gardens Sandy Beach, Puget Sound Surf Foam, Volleyball Courts, Driftwood & Fire Pits!
-                    this.ctx.fillStyle = this.isRainy ? '#b8a074' : '#e6ca96';
-                    this.ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
-                    // Gentle Puget Sound surf foam along water edge
-                    if (c > 0 && this.waterGrid[r] && this.waterGrid[r][c - 1]) {
-                        const surfShift = Math.sin(Date.now() / 480 + r * 0.8) * 4;
-                        this.ctx.fillStyle = 'rgba(255, 255, 255, 0.52)';
-                        this.ctx.fillRect(x, y, 10 + surfShift, TILE_SIZE);
-                    }
-                    // Golden Gardens Beach Sand Volleyball Court & Historic Brick Bathhouse Pavilion
-                    if (c === 5 && r === 22) {
-                        // Historic Golden Gardens Brick Bathhouse Pavilion
-                        this.ctx.fillStyle = '#9b2c2c';
-                        this.ctx.fillRect(x + 18, y + 22, 84, 48);
-                        this.ctx.strokeStyle = '#e2e8f0';
+                }
+            }
+        } else {
+            for (let i = 0; i < this.intersections.length; i++) {
+                visibleIntersections.push(this.intersections[i]);
+            }
+        }
+
+        const usedChunkCache = (typeof ChunkCache !== 'undefined')
+            ? ChunkCache.drawVisible(this, this.ctx, cx, cy, vMinX, vMaxX, vMinY, vMaxY)
+            : false;
+
+        if (!usedChunkCache && typeof ChunkCache !== 'undefined') {
+            ChunkCache.renderStaticWorldToCtx(
+                this, this.ctx, cx, cy,
+                startR, endR, startC, endC,
+                vMinX, vMaxX, vMinY, vMaxY,
+                visibleIntersections, diagRoads, lod
+            );
+        }
+
+        // Dynamic Puget Sound Wave Shimmer, Golden Gardens Surf Foam & Beach Fire Pits (coast tiles only: c <= 6)
+        if (lod < 2 && startC <= 6) {
+            const nowMs = Date.now();
+            const maxCoastC = Math.min(endC, 6);
+            for (let r = startR; r <= endR; r++) {
+                const wRow = this.waterGrid && this.waterGrid[r];
+                const bRow = this.beachGrid && this.beachGrid[r];
+                for (let c = startC; c <= maxCoastC; c++) {
+                    const x = c * TILE_SIZE - cx;
+                    const y = r * TILE_SIZE - cy;
+                    if (wRow && wRow[c]) {
+                        const waveOffset = Math.sin(nowMs / 600 + c * 0.7 + r * 0.5) * 6;
+                        this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
                         this.ctx.lineWidth = 2;
-                        this.ctx.strokeRect(x + 18, y + 22, 84, 48);
-                    } else if (c === 5 && (r === 24 || r === 26)) {
-                        // Beach Volleyball Court boundary lines & center net
-                        this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
-                        this.ctx.lineWidth = 1.8;
-                        this.ctx.strokeRect(x + 22, y + 18, 76, 84);
-                        this.ctx.strokeStyle = '#1e293b';
-                        this.ctx.lineWidth = 2.5;
                         this.ctx.beginPath();
-                        this.ctx.moveTo(x + 20, y + 60);
-                        this.ctx.lineTo(x + 98, y + 60);
+                        this.ctx.moveTo(x + 20 + waveOffset, y + 35);
+                        this.ctx.lineTo(x + 55 + waveOffset, y + 35);
+                        this.ctx.moveTo(x + 55 - waveOffset, y + 85);
+                        this.ctx.lineTo(x + 95 - waveOffset, y + 85);
                         this.ctx.stroke();
-                    } else {
-                        // Bleached Puget Sound driftwood logs & glowing Golden Gardens beach fire rings
-                        if ((r + c) % 2 === 0) {
-                            this.ctx.strokeStyle = '#8c7355';
-                            this.ctx.lineWidth = 5;
-                            this.ctx.lineCap = 'round';
-                            this.ctx.beginPath();
-                            this.ctx.moveTo(x + 30, y + 25);
-                            this.ctx.lineTo(x + 68, y + 48);
-                            this.ctx.stroke();
+                    } else if (bRow && bRow[c]) {
+                        if (c > 0 && wRow && wRow[c - 1]) {
+                            const surfShift = Math.sin(nowMs / 480 + r * 0.8) * 4;
+                            this.ctx.fillStyle = 'rgba(255, 255, 255, 0.52)';
+                            this.ctx.fillRect(x, y, 10 + surfShift, TILE_SIZE);
                         }
-                        if ((r * 3 + c) % 5 === 0) {
-                            this.ctx.fillStyle = '#4a5568';
-                            this.ctx.beginPath();
-                            this.ctx.arc(x + 64, y + 78, 8, 0, Math.PI * 2);
-                            this.ctx.fill();
-                            this.ctx.fillStyle = (Math.floor(Date.now() / 160 + r) % 2 === 0) ? '#f6ad55' : '#ed8936';
+                        if (!(c === 5 && (r === 22 || r === 24 || r === 26)) && ((r * 3 + c) % 5 === 0)) {
+                            this.ctx.fillStyle = (Math.floor(nowMs / 160 + r) % 2 === 0) ? '#f6ad55' : '#ed8936';
                             this.ctx.beginPath();
                             this.ctx.arc(x + 64, y + 78, 4.5, 0, Math.PI * 2);
                             this.ctx.fill();
-                        }
-                    }
-                } else if (this.parkGrid[r] && this.parkGrid[r][c]) {
-                    // Seamless Ballard Park Lawn & Outer Perimeter Sidewalk
-                    const pk = this.parkGrid[r][c];
-                    const isCemetery = pk.name === 'CROWN HILL CEMETERY';
-                    const isEvenStripe = ((r + c) & 1) === 0;
-                    if (isCemetery) {
-                        this.ctx.fillStyle = this.isRainy
-                            ? (isEvenStripe ? '#1e4631' : '#234e38')
-                            : (isEvenStripe ? '#276749' : '#2f855a');
-                    } else {
-                        this.ctx.fillStyle = this.isRainy
-                            ? (isEvenStripe ? '#22543d' : '#276749')
-                            : (isEvenStripe ? '#2f855a' : '#38a169');
-                    }
-                    this.ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
-
-                    // Draw concrete sidewalk border only along outer edges of the park
-                    const sideCol = this.isRainy ? '#a0aec0' : '#cbd5e0';
-                    this.ctx.fillStyle = sideCol;
-                    if (!this.parkGrid[r - 1] || this.parkGrid[r - 1][c] !== pk) this.ctx.fillRect(x, y, TILE_SIZE, 6);
-                    if (!this.parkGrid[r + 1] || this.parkGrid[r + 1][c] !== pk) this.ctx.fillRect(x, y + TILE_SIZE - 6, TILE_SIZE, 6);
-                    if (this.parkGrid[r][c - 1] !== pk) this.ctx.fillRect(x, y, 6, TILE_SIZE);
-                    if (this.parkGrid[r][c + 1] !== pk) this.ctx.fillRect(x + TILE_SIZE - 6, y, 6, TILE_SIZE);
-                } else {
-                    const t = this.map[r][c];
-                    const hasBld = this.buildingGrid[r] && this.buildingGrid[r][c];
-                    const vRoad = this.getVertRoadAt(c, r);
-                    const hRoad = this.getHorizRoadAt(c, r);
-                    const noSidewalkRoad =
-                        (t === 1 && vRoad && vRoad.hasSidewalk === false) ||
-                        (t === 2 && hRoad && hRoad.hasSidewalk === false) ||
-                        (t === 3 && ((vRoad && vRoad.hasSidewalk === false) || (hRoad && hRoad.hasSidewalk === false)));
-                    if (t === 8 || t === 9 || (t === 0 && !hasBld) || noSidewalkRoad) {
-                        // Lush neighborhood turf under diagonal road corridors and Olympic Manor / Blue Ridge open-lawn streets (OSM sidewalk=no)
-                        this.ctx.fillStyle = this.isRainy ? '#224d38' : '#348052';
-                        this.ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
-                    } else {
-                        // Concrete sidewalk & curb base around street-fronting parcels and orthogonal roads
-                        this.ctx.fillStyle = this.isRainy ? '#a0aec0' : '#cbd5e0';
-                        this.ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
-                    }
-                }
-
-                // 2.5D Terrain Hillshading & Topographic Contour Lines (every 20m: 20m, 40m, 60m, 80m, 100m)
-                if (!(this.waterGrid[r] && this.waterGrid[r][c]) && this.elevationGrid && this.elevationGrid[r]) {
-                    const el = this.elevationGrid[r][c] || 0;
-                    const sv = (this.slopeGrid && this.slopeGrid[r] && this.slopeGrid[r][c]) || null;
-                    if (sv && sv.slope > 0.03) {
-                        const sunDot = sv.gx * 0.72 + sv.gy * 0.68;
-                        if (sunDot < -0.02) {
-                            this.ctx.fillStyle = `rgba(15, 23, 42, ${Math.min(0.18, Math.abs(sunDot) * 1.1).toFixed(3)})`;
-                            this.ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
-                        } else if (sunDot > 0.02) {
-                            this.ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(0.11, sunDot * 0.85).toFixed(3)})`;
-                            this.ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
-                        }
-                    }
-                    if (r > 0 && c > 0) {
-                        const band = Math.floor(el / 20);
-                        const bandL = Math.floor((this.elevationGrid[r][c - 1] || 0) / 20);
-                        const bandU = Math.floor((this.elevationGrid[r - 1][c] || 0) / 20);
-                        if (band > 0 && (band !== bandL || band !== bandU)) {
-                            this.ctx.save();
-                            this.ctx.strokeStyle = 'rgba(226, 232, 240, 0.22)';
-                            this.ctx.lineWidth = 1.2;
-                            this.ctx.setLineDash([6, 4]);
-                            this.ctx.beginPath();
-                            if (band !== bandL) {
-                                this.ctx.moveTo(x + 2, y);
-                                this.ctx.lineTo(x + 2, y + TILE_SIZE);
-                            }
-                            if (band !== bandU) {
-                                this.ctx.moveTo(x, y + 2);
-                                this.ctx.lineTo(x + TILE_SIZE, y + 2);
-                            }
-                            this.ctx.stroke();
-                            if ((r + c) % 7 === 0) {
-                                this.ctx.fillStyle = 'rgba(226, 232, 240, 0.38)';
-                                this.ctx.font = 'bold 7px "Inter", sans-serif';
-                                this.ctx.fillText(`${Math.round(band * 20 * 3.28084 / 10) * 10} FT`, x + 18, y + 12);
-                            }
-                            this.ctx.restore();
                         }
                     }
                 }
@@ -5227,639 +5170,7 @@ const Game = {
             }
         }
 
-        // Ground-level parcel lots (lawns, fenced backyards, decks, alleys, walkways) at z = 0
-        this._lotDrawStamp = ((this._lotDrawStamp || 0) + 1) & 0x7fffffff;
-        const lotStamp = this._lotDrawStamp;
-        for (let r = startR; r <= endR; r++) {
-            const bRow = this.buildingGrid[r];
-            if (!bRow) continue;
-            for (let c = startC; c <= endC; c++) {
-                const b = bRow[c];
-                if (b && b._lotStamp !== lotStamp && b.drawLot) {
-                    b._lotStamp = lotStamp;
-                    b.drawLot(this.ctx, cx, cy);
-                }
-            }
-        }
-
-        // =====================================================================
-        // LAYER 2: LOCAL RESIDENTIAL STREETS (94px) vs WIDE ARTERIALS (156px)
-        // =====================================================================
-        const diagRoads = this.diagRoads || MapData.roads.filter(r => r.x1 !== r.x2 && r.y1 !== r.y2);
-
-        // Collect visible intersections once per frame from spatial intersectionGrid
-        const visibleIntersections = [];
-        this._visInterStamp = ((this._visInterStamp || 0) + 1) & 0x7fffffff;
-        const stamp = this._visInterStamp;
-        if (this.intersectionGrid && this.intersectionGrid.length > 0) {
-            const ir0 = Math.max(0, startR - 1);
-            const ir1 = Math.min(MAP_H - 1, endR + 1);
-            const ic0 = Math.max(0, startC - 1);
-            const ic1 = Math.min(MAP_W - 1, endC + 1);
-            for (let r = ir0; r <= ir1; r++) {
-                const iRow = this.intersectionGrid[r];
-                if (!iRow) continue;
-                for (let c = ic0; c <= ic1; c++) {
-                    const cell = iRow[c];
-                    if (cell && cell.length > 0) {
-                        for (let k = 0; k < cell.length; k++) {
-                            const inter = cell[k];
-                            if (inter._visStamp !== stamp) {
-                                inter._visStamp = stamp;
-                                visibleIntersections.push(inter);
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            for (let i = 0; i < this.intersections.length; i++) {
-                visibleIntersections.push(this.intersections[i]);
-            }
-        }
-
-        // Pass 2A: Multi-Pass Curved & Diagonal Road Sidewalk, Rolled Curb, Burke-Gilman Trail & Asphalt/Concrete
-        this.ctx.lineCap = 'round';
-        for (let i = 0; i < diagRoads.length; i++) {
-            const r = diagRoads[i];
-            if (r.hasSidewalk === false) continue; // Olympic Manor / Blue Ridge curvilinear streets have no sidewalks
-            const roadW = (r.type === 9) ? 156 : (r.isCollector ? 122 : 96);
-            this.ctx.strokeStyle = this.isRainy ? '#a0aec0' : '#cbd5e0';
-            this.ctx.lineWidth = roadW + 20;
-            this.ctx.beginPath();
-            this.ctx.moveTo(r.x1 * TILE_SIZE + TILE_SIZE / 2 - cx, r.y1 * TILE_SIZE + TILE_SIZE / 2 - cy);
-            this.ctx.lineTo(r.x2 * TILE_SIZE + TILE_SIZE / 2 - cx, r.y2 * TILE_SIZE + TILE_SIZE / 2 - cy);
-            this.ctx.stroke();
-        }
-        for (let i = 0; i < diagRoads.length; i++) {
-            const r = diagRoads[i];
-            const roadW = (r.type === 9) ? 156 : (r.isCollector ? 122 : 96);
-            // Olympic Manor & Blue Ridge streets have a bright rolled concrete Mountable Curb (OSM sidewalk=no)
-            this.ctx.strokeStyle = (r.hasSidewalk === false)
-                ? (this.isRainy ? '#94a3b8' : '#cbd5e1')
-                : (this.isRainy ? '#4a5568' : '#718096');
-            this.ctx.lineWidth = (r.hasSidewalk === false) ? (roadW + 5) : (roadW + 4);
-            this.ctx.beginPath();
-            this.ctx.moveTo(r.x1 * TILE_SIZE + TILE_SIZE / 2 - cx, r.y1 * TILE_SIZE + TILE_SIZE / 2 - cy);
-            this.ctx.lineTo(r.x2 * TILE_SIZE + TILE_SIZE / 2 - cx, r.y2 * TILE_SIZE + TILE_SIZE / 2 - cy);
-            this.ctx.stroke();
-        }
-        for (let i = 0; i < diagRoads.length; i++) {
-            const r = diagRoads[i];
-            const isArtDiag = (r.type === 9);
-            const roadW = isArtDiag ? 156 : (r.isCollector ? 122 : 96);
-            if (r.surface === 'concrete') {
-                // OSM surface=concrete (Shilshole Ave NW, Loyal Way NW, NW Leary Way)
-                this.ctx.strokeStyle = this.isRainy ? '#354152' : '#525e70';
-            } else {
-                this.ctx.strokeStyle = isArtDiag
-                    ? (this.isRainy ? '#283140' : '#434e61')
-                    : (this.isRainy ? '#2d3748' : '#4a5568');
-            }
-            this.ctx.lineWidth = roadW;
-            this.ctx.beginPath();
-            this.ctx.moveTo(r.x1 * TILE_SIZE + TILE_SIZE / 2 - cx, r.y1 * TILE_SIZE + TILE_SIZE / 2 - cy);
-            this.ctx.lineTo(r.x2 * TILE_SIZE + TILE_SIZE / 2 - cx, r.y2 * TILE_SIZE + TILE_SIZE / 2 - cy);
-            this.ctx.stroke();
-
-            // Iconic Burke-Gilman Multi-Use Bike Trail & Ballard Terminal Railroad along Shilshole Ave NW!
-            if (r.hasBurkeGilman) {
-                const x1_w = r.x1 * TILE_SIZE + TILE_SIZE / 2 - cx;
-                const y1_w = r.y1 * TILE_SIZE + TILE_SIZE / 2 - cy;
-                const x2_w = r.x2 * TILE_SIZE + TILE_SIZE / 2 - cx;
-                const y2_w = r.y2 * TILE_SIZE + TILE_SIZE / 2 - cy;
-                const dx = x2_w - x1_w, dy = y2_w - y1_w;
-                const len = Math.hypot(dx, dy) || 1;
-                const ux = dx / len, uy = dy / len;
-                const nx = -uy, ny = ux;
-
-                // Paved dark-asphalt Burke-Gilman Trail parallel to Shilshole Ave NW (+76px offset)
-                this.ctx.strokeStyle = this.isRainy ? '#1e293b' : '#334155';
-                this.ctx.lineWidth = 14;
-                this.ctx.beginPath();
-                this.ctx.moveTo(x1_w + nx * 76, y1_w + ny * 76);
-                this.ctx.lineTo(x2_w + nx * 76, y2_w + ny * 76);
-                this.ctx.stroke();
-
-                // Dashed yellow Burke-Gilman Trail centerline
-                this.ctx.save();
-                this.ctx.strokeStyle = '#eab308';
-                this.ctx.lineWidth = 1.2;
-                this.ctx.setLineDash([8, 8]);
-                this.ctx.beginPath();
-                this.ctx.moveTo(x1_w + nx * 76, y1_w + ny * 76);
-                this.ctx.lineTo(x2_w + nx * 76, y2_w + ny * 76);
-                this.ctx.stroke();
-                this.ctx.restore();
-
-                // Ballard Terminal Railroad wooden ties & steel rails embedded along the industrial edge (+54px offset)
-                this.ctx.strokeStyle = '#475569';
-                this.ctx.lineWidth = 1.4;
-                for (const rOff of [51, 57]) {
-                    this.ctx.beginPath();
-                    this.ctx.moveTo(x1_w + nx * rOff, y1_w + ny * rOff);
-                    this.ctx.lineTo(x2_w + nx * rOff, y2_w + ny * rOff);
-                    this.ctx.stroke();
-                }
-            }
-        }
-
-        // Pass 2B: Major Collector Streets (112px wide) & Local Residential Streets (92px wide)
-        // Includes OSM surface=concrete vs surface=asphalt and Olympic Manor sidewalk=no rolled curbs
-        for (let r = startR; r <= endR; r++) {
-            for (let c = startC; c <= endC; c++) {
-                const tile = this.map[r][c];
-                const x = c * TILE_SIZE - cx;
-                const y = r * TILE_SIZE - cy;
-
-                if (tile === 1) {
-                    const vRoad = this.getVertRoadAt(c, r);
-                    const isWide = Boolean(vRoad && (vRoad.isBoulevard || vRoad.isCollector));
-                    const noSidewalk = Boolean(vRoad && vRoad.hasSidewalk === false);
-                    const isConcrete = Boolean(vRoad && vRoad.surface === 'concrete');
-                    const curbInset = isWide ? 4 : 14;
-                    if (noSidewalk) {
-                        // Olympic Manor / Blue Ridge rolled concrete curb directly bordering open lawn turf (OSM sidewalk=no)
-                        this.ctx.fillStyle = this.isRainy ? '#94a3b8' : '#cbd5e1';
-                        this.ctx.fillRect(x + curbInset - 2.5, y, 2.5, TILE_SIZE);
-                        this.ctx.fillRect(x + TILE_SIZE - curbInset, y, 2.5, TILE_SIZE);
-                    } else if (!isWide) {
-                        // Green Seattle tree-lined planting strips between sidewalk and curb on residential streets
-                        this.ctx.fillStyle = this.isRainy ? '#22543d' : '#2f855a';
-                        this.ctx.fillRect(x + 2, y, curbInset - 3, TILE_SIZE);
-                        this.ctx.fillRect(x + TILE_SIZE - curbInset + 1, y, curbInset - 3, TILE_SIZE);
-                    }
-                    // Roadway surface (OSM jointed concrete vs dark asphalt)
-                    this.ctx.fillStyle = isConcrete
-                        ? (this.isRainy ? '#354152' : '#525e70')
-                        : (this.isRainy ? '#2d3748' : '#4a5568');
-                    this.ctx.fillRect(x + curbInset, y, TILE_SIZE - curbInset * 2, TILE_SIZE);
-                } else if (tile === 2) {
-                    const hRoad = this.getHorizRoadAt(c, r);
-                    const isWide = Boolean(hRoad && hRoad.isCollector);
-                    const noSidewalk = Boolean(hRoad && hRoad.hasSidewalk === false);
-                    const isConcrete = Boolean(hRoad && hRoad.surface === 'concrete');
-                    const curbInset = isWide ? 4 : 14;
-                    if (noSidewalk) {
-                        // Olympic Manor / Blue Ridge rolled concrete curb directly bordering open lawn turf (OSM sidewalk=no)
-                        this.ctx.fillStyle = this.isRainy ? '#94a3b8' : '#cbd5e1';
-                        this.ctx.fillRect(x, y + curbInset - 2.5, TILE_SIZE, 2.5);
-                        this.ctx.fillRect(x, y + TILE_SIZE - curbInset, TILE_SIZE, 2.5);
-                    } else if (!isWide) {
-                        this.ctx.fillStyle = this.isRainy ? '#22543d' : '#2f855a';
-                        this.ctx.fillRect(x, y + 2, TILE_SIZE, curbInset - 3);
-                        this.ctx.fillRect(x, y + TILE_SIZE - curbInset + 1, TILE_SIZE, curbInset - 3);
-                    }
-                    this.ctx.fillStyle = isConcrete
-                        ? (this.isRainy ? '#354152' : '#525e70')
-                        : (this.isRainy ? '#2d3748' : '#4a5568');
-                    this.ctx.fillRect(x, y + curbInset, TILE_SIZE, TILE_SIZE - curbInset * 2);
-                } else if (tile === 3) {
-                    // Local / collector intersection box
-                    const vRoad = this.getVertRoadAt(c, r);
-                    const hRoad = this.getHorizRoadAt(c, r);
-                    const vWide = Boolean(vRoad && (vRoad.isBoulevard || vRoad.isCollector));
-                    const hWide = Boolean(hRoad && hRoad.isCollector);
-                    const isConcrete = Boolean((vRoad && vRoad.surface === 'concrete') || (hRoad && hRoad.surface === 'concrete'));
-                    const pad = (vWide || hWide) ? 4 : 13;
-                    this.ctx.fillStyle = isConcrete
-                        ? (this.isRainy ? '#354152' : '#525e70')
-                        : (this.isRainy ? '#2d3748' : '#4a5568');
-                    this.ctx.fillRect(x + pad, y + pad, TILE_SIZE - pad * 2, TILE_SIZE - pad * 2);
-                }
-            }
-        }
-
-        // Pass 2C: Wide Major Arterials (tiles 6 & 7: 156px wide carriageway + RapidRide Red Bus Lanes + Protected Bike Lanes)
-        for (let r = startR; r <= endR; r++) {
-            for (let c = startC; c <= endC; c++) {
-                const tile = this.map[r][c];
-                const x = c * TILE_SIZE - cx;
-                const y = r * TILE_SIZE - cy;
-                const vRoad = this.getVertRoadAt(c, r);
-                const hRoad = this.getHorizRoadAt(c, r);
-                const isVertArt = (tile === 6) || (tile === 3 && vRoad?.type === 6);
-                const isHorizArt = (tile === 7) || (tile === 3 && hRoad?.type === 7);
-
-                if (isVertArt) {
-                    const vLanes = (vRoad && vRoad.lanes) || 4;
-                    const noSidewalk = Boolean(vRoad && vRoad.hasSidewalk === false);
-                    // Sidewalk & curb border outside the arterial
-                    this.ctx.fillStyle = this.isRainy ? '#a0aec0' : '#cbd5e0';
-                    this.ctx.fillRect(x - 26, y, TILE_SIZE + 52, TILE_SIZE);
-                    if (vLanes <= 2 && !noSidewalk) {
-                        // Landscaped tree-belt planting strip on 2-lane minor arterials (32nd Ave NW, 8th Ave N of 80th, 15th Ave N of 90th)
-                        this.ctx.fillStyle = this.isRainy ? '#22543d' : '#2f855a';
-                        this.ctx.fillRect(x - 16, y, 16, TILE_SIZE);
-                        this.ctx.fillRect(x + TILE_SIZE, y, 16, TILE_SIZE);
-                    }
-                    // Arterial carriageway (156px on 4/5-lane arterials, 148px on 3-lane arterials, 116px on 2-lane minor arterials)
-                    const isConc = Boolean(vRoad && vRoad.surface === 'concrete');
-                    this.ctx.fillStyle = isConc
-                        ? (this.isRainy ? '#333f52' : '#4e5b6e')
-                        : (this.isRainy ? '#283140' : '#434e61');
-                    const roadPad = vLanes >= 4 ? -18 : (vLanes === 3 ? -14 : 2);
-                    this.ctx.fillRect(x + roadPad, y, TILE_SIZE - roadPad * 2, TILE_SIZE);
-                    // King County Metro RapidRide D-Line Terra-Cotta Red "BUS ONLY" Outer Transit Lanes (15th Ave NW)
-                    if (vRoad && vRoad.hasBusLane) {
-                        this.ctx.fillStyle = 'rgba(185, 28, 28, 0.34)';
-                        this.ctx.fillRect(x - 4, y, 20, TILE_SIZE);
-                        this.ctx.fillRect(x + TILE_SIZE - 16, y, 20, TILE_SIZE);
-                    }
-                    // Green bike lanes (at ±68px on 4/5-lane arterials, or ±48px between travel lane & parking bay on 3-lane arterials like 24th Ave NW & 8th Ave NW!)
-                    if (vLanes >= 4) {
-                        this.ctx.fillStyle = 'rgba(72, 187, 120, 0.35)';
-                        this.ctx.fillRect(x - 16, y, 11, TILE_SIZE);
-                        this.ctx.fillRect(x + TILE_SIZE + 5, y, 11, TILE_SIZE);
-                    } else if (vLanes === 3) {
-                        this.ctx.fillStyle = 'rgba(72, 187, 120, 0.35)';
-                        this.ctx.fillRect(x + 7, y, 10, TILE_SIZE);
-                        this.ctx.fillRect(x + TILE_SIZE - 17, y, 10, TILE_SIZE);
-                    }
-                }
-                if (isHorizArt) {
-                    const hLanes = (hRoad && hRoad.lanes) || 4;
-                    this.ctx.fillStyle = this.isRainy ? '#a0aec0' : '#cbd5e0';
-                    this.ctx.fillRect(x, y - 26, TILE_SIZE, TILE_SIZE + 52);
-                    if (hLanes <= 2) {
-                        // Landscaped tree-belt planting strip on 2-lane minor arterials (NW 85th, NW 80th, NW 65th, NW Market W of 28th)
-                        this.ctx.fillStyle = this.isRainy ? '#22543d' : '#2f855a';
-                        this.ctx.fillRect(x, y - 16, TILE_SIZE, 16);
-                        this.ctx.fillRect(x, y + TILE_SIZE, TILE_SIZE, 16);
-                    }
-                    const isConc = Boolean(hRoad && hRoad.surface === 'concrete');
-                    this.ctx.fillStyle = isConc
-                        ? (this.isRainy ? '#333f52' : '#4e5b6e')
-                        : (this.isRainy ? '#283140' : '#434e61');
-                    const roadPad = hLanes >= 4 ? -18 : (hLanes === 3 ? -14 : 2);
-                    this.ctx.fillRect(x, y + roadPad, TILE_SIZE, TILE_SIZE - roadPad * 2);
-                    // King County Metro RapidRide D-Line / Route 40 Red "BUS ONLY" Outer Lanes (NW Market St)
-                    if (hRoad && hRoad.hasBusLane) {
-                        this.ctx.fillStyle = 'rgba(185, 28, 28, 0.34)';
-                        this.ctx.fillRect(x, y - 4, TILE_SIZE, 20);
-                        this.ctx.fillRect(x, y + TILE_SIZE - 16, TILE_SIZE, 20);
-                    }
-                    if (hLanes >= 4) {
-                        this.ctx.fillStyle = 'rgba(72, 187, 120, 0.35)';
-                        this.ctx.fillRect(x, y - 16, TILE_SIZE, 11);
-                        this.ctx.fillRect(x, y + TILE_SIZE + 5, TILE_SIZE, 11);
-                    } else if (hLanes === 3) {
-                        this.ctx.fillStyle = 'rgba(72, 187, 120, 0.35)';
-                        this.ctx.fillRect(x, y + 7, TILE_SIZE, 10);
-                        this.ctx.fillRect(x, y + TILE_SIZE - 17, TILE_SIZE, 10);
-                    }
-                }
-            }
-        }
-
-        // Pass 2D: Smooth circular asphalt plazas at intersections + Seattle Neighborhood Traffic Circles
-        for (let i = 0; i < visibleIntersections.length; i++) {
-            const inter = visibleIntersections[i];
-            const ix = inter.worldX - cx;
-            const iy = inter.worldY - cy;
-            if (ix > vMinX - 120 && ix < vMaxX + 120 && iy > vMinY - 120 && iy < vMaxY + 120) {
-                const rad = inter.hasArterial ? 82 : (inter.hasDiagonal ? 62 : 48);
-                this.ctx.fillStyle = inter.hasArterial
-                    ? (this.isRainy ? '#283140' : '#434e61')
-                    : (this.isRainy ? '#2d3748' : '#4a5568');
-                this.ctx.beginPath();
-                this.ctx.arc(ix, iy, rad, 0, Math.PI * 2);
-                this.ctx.fill();
-
-                // Iconic Seattle Neighborhood Traffic Circle on uncontrolled local residential intersections!
-                if (inter.hasTrafficCircle) {
-                    this.ctx.fillStyle = this.isRainy ? '#cbd5e0' : '#e2e8f0';
-                    this.ctx.beginPath();
-                    this.ctx.arc(ix, iy, 13, 0, Math.PI * 2);
-                    this.ctx.fill();
-                    this.ctx.strokeStyle = '#ecc94b';
-                    this.ctx.lineWidth = 1.5;
-                    this.ctx.stroke();
-
-                    this.ctx.fillStyle = this.isRainy ? '#22543d' : '#38a169';
-                    this.ctx.beginPath();
-                    this.ctx.arc(ix, iy, 9.5, 0, Math.PI * 2);
-                    this.ctx.fill();
-
-                    this.ctx.fillStyle = '#143323';
-                    this.ctx.beginPath();
-                    this.ctx.arc(ix - 1, iy - 1, 5, 0, Math.PI * 2);
-                    this.ctx.fill();
-                }
-            }
-        }
-
-        // =====================================================================
-        // LAYER 3: ROAD CENTERLINES, MULTI-LANE DIVIDERS, BUS LANES & GREENWAYS
-        // =====================================================================
-        for (let r = startR; r <= endR; r++) {
-            for (let c = startC; c <= endC; c++) {
-                const tile = this.map[r][c];
-                if (tile !== 1 && tile !== 2 && tile !== 6 && tile !== 7) continue;
-                const x = c * TILE_SIZE - cx;
-                const y = r * TILE_SIZE - cy;
-
-                if (this._getTileInterFlags(c, r) & 1) continue;
-
-                const midX = x + TILE_SIZE / 2;
-                const midY = y + TILE_SIZE / 2;
-
-                if (tile === 1) {
-                    const vRoad = this.getVertRoadAt(c, r);
-                    if (vRoad && vRoad.isBoulevard) {
-                        // 14th Ave NW Landscaped Park/Gravel Boulevard Median!
-                        this.ctx.fillStyle = this.isRainy ? '#94a3b8' : '#cbd5e0';
-                        this.ctx.fillRect(midX - 10, y + 4, 20, TILE_SIZE - 8);
-                        this.ctx.fillStyle = this.isRainy ? '#22543d' : '#2f855a';
-                        this.ctx.fillRect(midX - 8, y + 6, 16, TILE_SIZE - 12);
-                    } else if (vRoad && vRoad.isCollector) {
-                        // Major Collector double yellow centerline (non-collector residential streets have no yellow line!)
-                        this.ctx.fillStyle = '#d69e2e';
-                        this.ctx.fillRect(midX - 2, y, 1.8, TILE_SIZE);
-                        this.ctx.fillRect(midX + 1.5, y, 1.8, TILE_SIZE);
-                    }
-                    // Seattle Neighborhood Greenway (17th Ave NW, 26th Ave NW): White Sharrows & Asphalt Speed Cushions
-                    if (vRoad && vRoad.isGreenway) {
-                        if (r % 2 === 0) {
-                            // Mid-block Seattle Asphalt Speed Hump / Cushion with white chevron triangles
-                            this.ctx.fillStyle = 'rgba(15, 23, 42, 0.35)';
-                            this.ctx.fillRect(x + 22, midY - 8, TILE_SIZE - 44, 16);
-                            this.ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
-                            this.ctx.font = 'bold 8px sans-serif';
-                            this.ctx.textAlign = 'center';
-                            this.ctx.fillText('▲', midX - 16, midY + 3);
-                            this.ctx.fillText('▼', midX + 16, midY + 3);
-                        } else {
-                            // White Neighborhood Greenway Sharrow (double chevron + bike symbol)
-                            this.ctx.fillStyle = 'rgba(255, 255, 255, 0.52)';
-                            this.ctx.font = 'bold 10px sans-serif';
-                            this.ctx.textAlign = 'center';
-                            this.ctx.fillText('⌃', midX - 14, midY - 12);
-                            this.ctx.fillText('⌃', midX - 14, midY - 7);
-                            this.ctx.fillText('∨', midX + 14, midY + 14);
-                            this.ctx.fillText('∨', midX + 14, midY + 9);
-                        }
-                    }
-                } else if (tile === 6) {
-                    const vRoad = this.getVertRoadAt(c, r);
-                    const vLanes = (vRoad && vRoad.lanes) || 4;
-                    const hasMiddle = Boolean(vRoad ? vRoad.hasMiddleLane : true);
-
-                    if (hasMiddle) {
-                        // Center Two-Way Left-Turn Lane (TWLTL / Middle Lane: 26px on 3-lane arterials like 24th/8th Ave, 30px on 5-lane 15th Ave)!
-                        const halfMid = (vLanes === 3) ? 13 : 15;
-                        this.ctx.fillStyle = 'rgba(15, 23, 42, 0.16)';
-                        this.ctx.fillRect(midX - halfMid, y, halfMid * 2, TILE_SIZE);
-
-                        // Outer solid yellow lines + inner dashed yellow lines bounding the middle lane
-                        this.ctx.fillStyle = '#ecc94b';
-                        this.ctx.fillRect(midX - halfMid, y, 2, TILE_SIZE);
-                        this.ctx.fillRect(midX + halfMid - 2, y, 2, TILE_SIZE);
-                        for (let k = 6; k < TILE_SIZE; k += 24) {
-                            this.ctx.fillRect(midX - halfMid + 3.5, y + k, 1.8, 12);
-                            this.ctx.fillRect(midX + halfMid - 5.3, y + k, 1.8, 12);
-                        }
-
-                        // Bidirectional white turn arrows painted inside the middle lane
-                        if (r % 2 === 0) {
-                            this.ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
-                            this.ctx.font = 'bold 11px sans-serif';
-                            this.ctx.textAlign = 'center';
-                            this.ctx.fillText('↰', midX - 2, y + 38);
-                            this.ctx.fillText('↱', midX + 2, y + 84);
-                        }
-                    } else {
-                        // Double yellow median line (2-lane arterials: 32nd Ave NW, 24th Ave N of 85th, 15th Ave N of 90th, 8th Ave N of 80th)
-                        this.ctx.fillStyle = '#ecc94b';
-                        this.ctx.fillRect(midX - 3, y, 2, TILE_SIZE);
-                        this.ctx.fillRect(midX + 1, y, 2, TILE_SIZE);
-                    }
-
-                    // Dashed white lane dividers between inner and outer travel lanes ONLY on 4/5-lane arterials (2 lanes per direction)!
-                    // (On 3-lane 24th Ave NW & 8th Ave NW, and 2-lane 32nd Ave NW, there is 1 travel lane per direction!)
-                    if (vLanes >= 4) {
-                        this.ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
-                        for (let k = 8; k < TILE_SIZE; k += 24) {
-                            this.ctx.fillRect(midX - 44, y + k, 1.8, 12);
-                            this.ctx.fillRect(midX + 42.2, y + k, 1.8, 12);
-                        }
-                        // Solid white bike lane buffer lines at ±65px
-                        this.ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
-                        this.ctx.fillRect(x - 5, y, 1.2, TILE_SIZE);
-                        this.ctx.fillRect(x + TILE_SIZE + 3.8, y, 1.2, TILE_SIZE);
-                    } else if (vLanes === 3) {
-                        // Solid white bike lane buffer lines on 3-lane arterials (24th Ave NW, 8th Ave NW) separating travel lane, bike lane & parking bay
-                        this.ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
-                        this.ctx.fillRect(x + 17, y, 1.2, TILE_SIZE);
-                        this.ctx.fillRect(x + TILE_SIZE - 18.2, y, 1.2, TILE_SIZE);
-                    }
-                    // RapidRide D-Line "BUS ONLY" white pavement stencils in outer red transit lanes
-                    if (vRoad && vRoad.hasBusLane && r % 2 === 1) {
-                        this.ctx.save();
-                        this.ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
-                        this.ctx.font = 'bold 6.5px sans-serif';
-                        this.ctx.textAlign = 'center';
-                        this.ctx.fillText('BUS', x + 6, y + 48);
-                        this.ctx.fillText('ONLY', x + 6, y + 57);
-                        this.ctx.fillText('BUS', x + TILE_SIZE - 6, y + 68);
-                        this.ctx.fillText('ONLY', x + TILE_SIZE - 6, y + 77);
-                        this.ctx.restore();
-                    }
-                } else if (tile === 2) {
-                    const hRoad = this.getHorizRoadAt(c, r);
-                    if (hRoad && hRoad.isCollector) {
-                        // Major Collector double yellow centerline (non-collector residential streets have no yellow line!)
-                        this.ctx.fillStyle = '#d69e2e';
-                        this.ctx.fillRect(x, midY - 2, TILE_SIZE, 1.8);
-                        this.ctx.fillRect(x, midY + 1.5, TILE_SIZE, 1.8);
-                    }
-                    // Seattle Neighborhood Greenway (NW 58th, NW 83rd, NW 90th, NW 92nd): Sharrows & Speed Cushions
-                    if (hRoad && hRoad.isGreenway) {
-                        if (c % 2 === 0) {
-                            this.ctx.fillStyle = 'rgba(15, 23, 42, 0.35)';
-                            this.ctx.fillRect(midX - 8, y + 22, 16, TILE_SIZE - 44);
-                            this.ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
-                            this.ctx.font = 'bold 8px sans-serif';
-                            this.ctx.textAlign = 'center';
-                            this.ctx.fillText('◀', midX, midY - 13);
-                            this.ctx.fillText('▶', midX, midY + 18);
-                        } else {
-                            this.ctx.fillStyle = 'rgba(255, 255, 255, 0.52)';
-                            this.ctx.font = 'bold 10px sans-serif';
-                            this.ctx.textAlign = 'center';
-                            this.ctx.fillText('«', midX - 10, midY - 12);
-                            this.ctx.fillText('»', midX + 10, midY + 16);
-                        }
-                    }
-                } else if (tile === 7) {
-                    const hRoad = this.getHorizRoadAt(c, r);
-                    const hLanes = (hRoad && hRoad.lanes) || 4;
-                    const hasMiddle = Boolean(hRoad ? hRoad.hasMiddleLane : true);
-
-                    if (hasMiddle) {
-                        // Center Two-Way Left-Turn Lane (TWLTL / Middle Lane)!
-                        const halfMid = (hLanes === 3) ? 13 : 15;
-                        this.ctx.fillStyle = 'rgba(15, 23, 42, 0.16)';
-                        this.ctx.fillRect(x, midY - halfMid, TILE_SIZE, halfMid * 2);
-
-                        this.ctx.fillStyle = '#ecc94b';
-                        this.ctx.fillRect(x, midY - halfMid, TILE_SIZE, 2);
-                        this.ctx.fillRect(x, midY + halfMid - 2, TILE_SIZE, 2);
-                        for (let k = 6; k < TILE_SIZE; k += 24) {
-                            this.ctx.fillRect(x + k, midY - halfMid + 3.5, 12, 1.8);
-                            this.ctx.fillRect(x + k, midY + halfMid - 5.3, 12, 1.8);
-                        }
-
-                        if (c % 2 === 0) {
-                            this.ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
-                            this.ctx.font = 'bold 11px sans-serif';
-                            this.ctx.textAlign = 'center';
-                            this.ctx.fillText('↶', x + 38, midY - 2);
-                            this.ctx.fillText('↷', x + 84, midY + 5);
-                        }
-                    } else {
-                        // Double yellow median line (2-lane arterials: NW 85th St, NW 80th St, NW 65th St, NW Market St W of 28th)
-                        this.ctx.fillStyle = '#ecc94b';
-                        this.ctx.fillRect(x, midY - 3, TILE_SIZE, 2);
-                        this.ctx.fillRect(x, midY + 1, TILE_SIZE, 2);
-                    }
-
-                    // Dashed white lane dividers between inner and outer travel lanes ONLY on 4/5-lane arterials (NW Market St E of 28th)!
-                    if (hLanes >= 4) {
-                        this.ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
-                        for (let k = 8; k < TILE_SIZE; k += 24) {
-                            this.ctx.fillRect(x + k, midY - 44, 12, 1.8);
-                            this.ctx.fillRect(x + k, midY + 42.2, 12, 1.8);
-                        }
-                        this.ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
-                        this.ctx.fillRect(x, y - 5, TILE_SIZE, 1.2);
-                        this.ctx.fillRect(x, y + TILE_SIZE + 3.8, TILE_SIZE, 1.2);
-                    } else if (hLanes === 3) {
-                        this.ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
-                        this.ctx.fillRect(x, y + 17, TILE_SIZE, 1.2);
-                        this.ctx.fillRect(x, y + TILE_SIZE - 18.2, TILE_SIZE, 1.2);
-                    }
-                    // RapidRide "BUS ONLY" white pavement stencils in outer red transit lanes (NW Market St)
-                    if (hRoad && hRoad.hasBusLane && c % 2 === 1) {
-                        this.ctx.save();
-                        this.ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
-                        this.ctx.font = 'bold 6.5px sans-serif';
-                        this.ctx.textAlign = 'center';
-                        this.ctx.fillText('BUS ONLY', x + 60, y + 8);
-                        this.ctx.fillText('BUS ONLY', x + 60, y + TILE_SIZE - 4);
-                        this.ctx.restore();
-                    }
-                }
-            }
-        }
-
-        // Diagonal Road Markings (including Middle Turn Lanes on Leary, Bus Lanes on Holman, & T-Stalls on Ballard Ave!)
-        diagRoads.forEach(r => {
-            const x1_w = r.x1 * TILE_SIZE + TILE_SIZE / 2;
-            const y1_w = r.y1 * TILE_SIZE + TILE_SIZE / 2;
-            const x2_w = r.x2 * TILE_SIZE + TILE_SIZE / 2;
-            const y2_w = r.y2 * TILE_SIZE + TILE_SIZE / 2;
-
-            const dx = x2_w - x1_w;
-            const dy = y2_w - y1_w;
-            const len = Math.hypot(dx, dy) || 1;
-            const ux = dx / len;
-            const uy = dy / len;
-            const nx = -uy;
-            const ny = ux;
-
-            if (r.type === 9) {
-                // Holman Rd NW RapidRide D-Line red bus lanes
-                if (r.hasBusLane) {
-                    this.ctx.strokeStyle = 'rgba(185, 28, 28, 0.34)';
-                    this.ctx.lineWidth = 16;
-                    this.ctx.lineCap = 'butt';
-                    for (const bSide of [-56, 56]) {
-                        this.ctx.beginPath();
-                        this.ctx.moveTo(x1_w - cx + nx * bSide, y1_w - cy + ny * bSide);
-                        this.ctx.lineTo(x2_w - cx + nx * bSide, y2_w - cy + ny * bSide);
-                        this.ctx.stroke();
-                    }
-                }
-                this.ctx.strokeStyle = 'rgba(72, 187, 120, 0.35)';
-                this.ctx.lineWidth = 11;
-                this.ctx.lineCap = 'butt';
-                this.ctx.beginPath();
-                this.ctx.moveTo(x1_w - cx + nx * 70, y1_w - cy + ny * 70);
-                this.ctx.lineTo(x2_w - cx + nx * 70, y2_w - cy + ny * 70);
-                this.ctx.stroke();
-
-                this.ctx.beginPath();
-                this.ctx.moveTo(x1_w - cx - nx * 70, y1_w - cy - ny * 70);
-                this.ctx.lineTo(x2_w - cx - nx * 70, y2_w - cy - ny * 70);
-                this.ctx.stroke();
-            }
-
-            this.ctx.lineCap = 'butt';
-            const dashSegs = r._dashSegments;
-            if (dashSegs && dashSegs.length > 0) {
-                for (let sIdx = 0; sIdx < dashSegs.length; sIdx++) {
-                    const seg = dashSegs[sIdx];
-                    const midSX = seg.midX - cx;
-                    const midSY = seg.midY - cy;
-                    if (midSX < vMinX - 90 || midSX > vMaxX + 90 || midSY < vMinY - 90 || midSY > vMaxY + 90) continue;
-
-                    const sx1 = seg.x1 - cx;
-                    const sy1 = seg.y1 - cy;
-                    const sx2 = seg.x2 - cx;
-                    const sy2 = seg.y2 - cy;
-
-                    if (r.type === 9 && r.hasMiddleLane) {
-                        // Middle Turn Lane (TWLTL) along diagonal arterials (Leary Ave / Leary Way / Holman Rd)
-                        this.ctx.strokeStyle = '#ecc94b';
-                        this.ctx.lineWidth = 2;
-                        this.ctx.beginPath();
-                        for (const side of [-14, 14]) {
-                            this.ctx.moveTo(sx1 + nx * side, sy1 + ny * side);
-                            this.ctx.lineTo(sx2 + nx * side, sy2 + ny * side);
-                        }
-                        this.ctx.stroke();
-                        // Dashed white outer lane dividers
-                        if (seg.even) {
-                            this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
-                            this.ctx.lineWidth = 1.6;
-                            this.ctx.beginPath();
-                            for (const side of [-44, 44]) {
-                                this.ctx.moveTo(sx1 + nx * side, sy1 + ny * side);
-                                this.ctx.lineTo(sx2 + nx * side, sy2 + ny * side);
-                            }
-                            this.ctx.stroke();
-                        }
-                    } else if (r.type === 9 || r.isCollector) {
-                        this.ctx.strokeStyle = r.type === 9 ? '#ecc94b' : '#d69e2e';
-                        this.ctx.lineWidth = 2;
-                        this.ctx.beginPath();
-                        this.ctx.moveTo(sx1 + nx * 2, sy1 + ny * 2);
-                        this.ctx.lineTo(sx2 + nx * 2, sy2 + ny * 2);
-                        this.ctx.moveTo(sx1 - nx * 2, sy1 - ny * 2);
-                        this.ctx.lineTo(sx2 - nx * 2, sy2 - ny * 2);
-                        this.ctx.stroke();
-                    }
-
-                    // Diagonal Commercial Metered Parking Lines & White T-Stalls (Ballard Ave NW & Seaview Ave NW!)
-                    if (r.parkingMarking === 'T_STALLS' || r.parkingMarking === 'WHITE_LINE') {
-                        const pLineOffset = 29;
-                        this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.48)';
-                        this.ctx.lineWidth = 1.4;
-                        this.ctx.beginPath();
-                        for (const side of [-1, 1]) {
-                            this.ctx.moveTo(sx1 + nx * side * pLineOffset, sy1 + ny * side * pLineOffset);
-                            this.ctx.lineTo(sx2 + nx * side * pLineOffset, sy2 + ny * side * pLineOffset);
-                            if (r.parkingMarking === 'T_STALLS' && seg.even) {
-                                this.ctx.moveTo(sx1 + nx * side * pLineOffset, sy1 + ny * side * pLineOffset);
-                                this.ctx.lineTo(sx1 + nx * side * (pLineOffset + 9), sy1 + ny * side * (pLineOffset + 9));
-                            }
-                        }
-                        this.ctx.stroke();
-                    }
-                }
-            }
-        });
+        // (Static Parcel Lots, Layer 2 Roads, Intersections & Layer 3 Road Markings are baked into ChunkCache!)
 
         // =====================================================================
         // LAYER 3B: TURN-BY-TURN ON-ROAD GLOWING GPS ROUTE RIBBON (Toggled via showGPSRoute / KeyG)
@@ -5928,30 +5239,9 @@ const Game = {
             }
         }
 
-        // Draw Potholes
-        this.potholes.forEach(p => {
-            const px = p.x - cx;
-            const py = p.y - cy;
-            if (px > vMinX - 50 && px < vMaxX + 50 && py > vMinY - 50 && py < vMaxY + 50) {
-                this.ctx.fillStyle = 'rgba(26, 32, 44, 0.9)';
-                this.ctx.beginPath();
-                this.ctx.ellipse(px, py, 15, 9, 0, 0, Math.PI * 2);
-                this.ctx.fill();
+        // (Static Potholes are baked into ChunkCache!)
 
-                this.ctx.fillStyle = '#0a0f1d';
-                this.ctx.beginPath();
-                this.ctx.ellipse(px + 1, py + 1, 10, 6, 0, 0, Math.PI * 2);
-                this.ctx.fill();
-
-                this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
-                this.ctx.lineWidth = 1;
-                this.ctx.beginPath();
-                this.ctx.ellipse(px, py, 16, 10, 0, 0, Math.PI * 2);
-                this.ctx.stroke();
-            }
-        });
-
-        // Draw Puddles
+        // Draw Puddles (animated rain ripples)
         this.puddles.forEach(p => {
             const px = p.x - cx;
             const py = p.y - cy;
@@ -5976,125 +5266,25 @@ const Game = {
             }
         });
 
-        // Road Surface Micro-Details: OSM Concrete Expansion Joints, Manhole Covers, Storm Drains, Tar-Seal Cracks & Bike Stencils
-        for (let r = startR; r <= endR; r++) {
-            for (let c = startC; c <= endC; c++) {
-                const tile = this.map[r][c];
-                if (tile !== 1 && tile !== 2 && tile !== 3 && tile !== 6 && tile !== 7) continue;
-                const x = c * TILE_SIZE - cx;
-                const y = r * TILE_SIZE - cy;
-                const hSeed = (r * 31 + c * 17) % 100;
-                const vRoad = this.getVertRoadAt(c, r);
-                const hRoad = this.getHorizRoadAt(c, r);
-                const isConcreteRoad =
-                    ((tile === 1 || tile === 6) && vRoad?.surface === 'concrete') ||
-                    ((tile === 2 || tile === 7) && hRoad?.surface === 'concrete');
-
-                if (isConcreteRoad) {
-                    // Authentic Seattle Jointed Concrete Roadway Slabs (OSM surface=concrete: NW 85th, 14th Ave, 8th Ave, NW 83rd, etc.)
-                    this.ctx.strokeStyle = 'rgba(15, 23, 42, 0.28)';
-                    this.ctx.lineWidth = 1.0;
-                    this.ctx.beginPath();
-                    if (tile === 1 || tile === 6) {
-                        const inset = (tile === 6) ? -16 : (vRoad?.isCollector || vRoad?.isBoulevard ? 5 : 15);
-                        for (let jy = 30; jy < TILE_SIZE; jy += 30) {
-                            this.ctx.moveTo(x + inset, y + jy);
-                            this.ctx.lineTo(x + TILE_SIZE - inset, y + jy);
-                        }
-                        this.ctx.moveTo(x + TILE_SIZE * 0.35, y);
-                        this.ctx.lineTo(x + TILE_SIZE * 0.35, y + TILE_SIZE);
-                        this.ctx.moveTo(x + TILE_SIZE * 0.65, y);
-                        this.ctx.lineTo(x + TILE_SIZE * 0.65, y + TILE_SIZE);
-                    } else {
-                        const inset = (tile === 7) ? -16 : (hRoad?.isCollector ? 5 : 15);
-                        for (let jx = 30; jx < TILE_SIZE; jx += 30) {
-                            this.ctx.moveTo(x + jx, y + inset);
-                            this.ctx.lineTo(x + jx, y + TILE_SIZE - inset);
-                        }
-                        this.ctx.moveTo(x, y + TILE_SIZE * 0.35);
-                        this.ctx.lineTo(x + TILE_SIZE, y + TILE_SIZE * 0.35);
-                        this.ctx.moveTo(x, y + TILE_SIZE * 0.65);
-                        this.ctx.lineTo(x + TILE_SIZE, y + TILE_SIZE * 0.65);
-                    }
-                    this.ctx.stroke();
-                } else if (hSeed < 38) {
-                    // Asphalt tar-seal cracks on older asphalt road tiles
-                    this.ctx.strokeStyle = 'rgba(15, 23, 42, 0.42)';
-                    this.ctx.lineWidth = 1.1;
-                    this.ctx.beginPath();
-                    const cx0 = x + 32 + (hSeed % 45);
-                    const cy0 = y + 28 + ((hSeed * 3) % 50);
-                    this.ctx.moveTo(cx0, cy0);
-                    this.ctx.lineTo(cx0 + (hSeed % 2 === 0 ? 14 : -12), cy0 + 9);
-                    this.ctx.lineTo(cx0 + (hSeed % 2 === 0 ? 22 : -19), cy0 + 4);
-                    this.ctx.stroke();
-                }
-
-                // Cast-iron sewer manhole covers + rising steam wisps in rain/night
-                if ((r * 7 + c * 13) % 4 === 0) {
-                    const mx = x + TILE_SIZE * 0.5 + ((r % 2 === 0) ? 16 : -16);
-                    const my = y + TILE_SIZE * 0.5 + ((c % 2 === 0) ? -14 : 14);
-                    this.ctx.fillStyle = '#1e293b';
-                    this.ctx.beginPath();
-                    this.ctx.arc(mx, my, 5.5, 0, Math.PI * 2);
-                    this.ctx.fill();
-                    this.ctx.strokeStyle = '#475569';
-                    this.ctx.lineWidth = 1;
-                    this.ctx.stroke();
-                    // Waffle grid pattern inside manhole lid
-                    this.ctx.fillStyle = '#334155';
-                    this.ctx.fillRect(mx - 3, my - 1, 6, 2);
-                    this.ctx.fillRect(mx - 1, my - 3, 2, 6);
-
-                    if (this.isRainy || this.timeOfDay === 3 || this.timeOfDay === 0) {
-                        const steamPhase = (Date.now() / 420 + r * 3 + c * 5) % (Math.PI * 2);
+        // (Static Concrete Joints, Asphalt Cracks, Manhole Covers, Storm Drains & Bike Symbols are baked into ChunkCache!)
+        // Dynamic rising manhole steam wisps during rain, night, or cool Seattle mornings (LOD 0 only)
+        if (lod === 0 && (this.isRainy || this.timeOfDay === 3 || this.timeOfDay === 0)) {
+            const nowMs = Date.now();
+            this.ctx.fillStyle = 'rgba(226, 232, 240, 0.16)';
+            for (let r = startR; r <= endR; r++) {
+                const mRow = this.map[r];
+                if (!mRow) continue;
+                for (let c = startC; c <= endC; c++) {
+                    const tile = mRow[c];
+                    if ((tile === 1 || tile === 2 || tile === 3 || tile === 6 || tile === 7) && (r * 7 + c * 13) % 4 === 0) {
+                        const mx = c * TILE_SIZE - cx + TILE_SIZE * 0.5 + ((r % 2 === 0) ? 16 : -16);
+                        const my = r * TILE_SIZE - cy + TILE_SIZE * 0.5 + ((c % 2 === 0) ? -14 : 14);
+                        const steamPhase = (nowMs / 420 + r * 3 + c * 5) % (Math.PI * 2);
                         const sxOff = Math.sin(steamPhase) * 4;
-                        const syOff = -((Date.now() / 65 + r * 19 + c * 11) % 14);
-                        this.ctx.fillStyle = 'rgba(226, 232, 240, 0.16)';
+                        const syOff = -((nowMs / 65 + r * 19 + c * 11) % 14);
                         this.ctx.beginPath();
                         this.ctx.arc(mx + sxOff, my + syOff, 4.5 + Math.abs(syOff) * 0.25, 0, Math.PI * 2);
                         this.ctx.fill();
-                    }
-                }
-
-                // Curbside storm drain grates
-                if ((tile === 1 || tile === 6) && (r + c) % 3 === 0) {
-                    const curbX = (tile === 6) ? x - 16 : x + 14;
-                    this.ctx.fillStyle = '#0f172a';
-                    this.ctx.fillRect(curbX, y + 48, 5, 12);
-                    this.ctx.strokeStyle = '#475569';
-                    this.ctx.lineWidth = 0.8;
-                    this.ctx.strokeRect(curbX, y + 48, 5, 12);
-                }
-
-                // Painted white bicycle lane symbols on arterial protected bike lanes
-                if (tile === 6 && r % 2 === 0) {
-                    this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
-                    this.ctx.lineWidth = 1.1;
-                    for (const bxOff of [x - 11, x + TILE_SIZE + 11]) {
-                        const byOff = y + TILE_SIZE * 0.5;
-                        this.ctx.beginPath();
-                        this.ctx.arc(bxOff, byOff - 4, 2.2, 0, Math.PI * 2);
-                        this.ctx.moveTo(bxOff, byOff - 1.5);
-                        this.ctx.lineTo(bxOff, byOff + 2);
-                        this.ctx.stroke();
-                        this.ctx.beginPath();
-                        this.ctx.arc(bxOff, byOff + 4, 2.2, 0, Math.PI * 2);
-                        this.ctx.stroke();
-                    }
-                } else if (tile === 7 && c % 2 === 0) {
-                    this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
-                    this.ctx.lineWidth = 1.1;
-                    for (const byOff of [y - 11, y + TILE_SIZE + 11]) {
-                        const bxOff = x + TILE_SIZE * 0.5;
-                        this.ctx.beginPath();
-                        this.ctx.arc(bxOff - 4, byOff, 2.2, 0, Math.PI * 2);
-                        this.ctx.moveTo(bxOff - 1.5, byOff);
-                        this.ctx.lineTo(bxOff + 2, byOff);
-                        this.ctx.stroke();
-                        this.ctx.beginPath();
-                        this.ctx.arc(bxOff + 4, byOff, 2.2, 0, Math.PI * 2);
-                        this.ctx.stroke();
                     }
                 }
             }
@@ -6246,50 +5436,7 @@ const Game = {
             });
         }
 
-        // Draw High-Contrast Seattle Street Names & Real 100-Block Stencils on Asphalt (culled via spatial textGrid!)
-        this.ctx.textAlign = 'center';
-        this.ctx.textBaseline = 'middle';
-        if (this.textGrid) {
-            const tr0 = Math.max(0, startR - 1);
-            const tr1 = Math.min(MAP_H - 1, endR + 1);
-            const tc0 = Math.max(0, startC - 1);
-            const tc1 = Math.min(MAP_W - 1, endC + 1);
-            for (let r = tr0; r <= tr1; r++) {
-                const tRow = this.textGrid[r];
-                if (!tRow) continue;
-                for (let c = tc0; c <= tc1; c++) {
-                    const cell = tRow[c];
-                    if (!cell) continue;
-                    for (let k = 0; k < cell.length; k++) {
-                        const t = cell[k];
-                        const tx = t.x - cx; const ty = t.y - cy;
-                        if (tx > vMinX - 140 && tx < vMaxX + 140 && ty > vMinY - 140 && ty < vMaxY + 140) {
-                            this.ctx.save();
-                            this.ctx.translate(tx, ty);
-                            if (t.vertical) this.ctx.rotate(-Math.PI / 2);
-                            else if (t.diagonal) this.ctx.rotate(t.angle);
-
-                            const fullStr = t.fullStr || t.text.toUpperCase();
-                            this.ctx.font = t.isArterial ? '800 13px "Inter", sans-serif' : 'bold 11.5px "Inter", sans-serif';
-                            if (t._cachedW === undefined) {
-                                t._cachedW = this.ctx.measureText(fullStr).width;
-                            }
-                            const tw = t._cachedW;
-
-                            // Subtle dark asphalt backing pill so pavement street names & block numbers pop clearly over concrete joints & lane stripes
-                            this.ctx.fillStyle = 'rgba(15, 23, 42, 0.42)';
-                            this.ctx.fillRect(-tw * 0.5 - 7, -8.5, tw + 14, 17);
-
-                            this.ctx.fillStyle = t.isArterial
-                                ? 'rgba(254, 240, 138, 0.78)'
-                                : (t.isCollector ? 'rgba(248, 250, 252, 0.72)' : 'rgba(226, 232, 240, 0.64)');
-                            this.ctx.fillText(fullStr, 0, 0.5);
-                            this.ctx.restore();
-                        }
-                    }
-                }
-            }
-        }
+        // (Static Seattle Street Names & 100-Block Stencils are now baked into ChunkCache!)
 
         // Bergen Place Nordic Triangular Plaza (at 22nd Ave NW, NW Market St & Leary Ave NW)
         {
@@ -6339,100 +5486,13 @@ const Game = {
         // Street-level Props, Curbside Parked Cars & 2.5D Active Vehicles
         this.props.forEach(p => p.draw(this.ctx, cx, cy));
 
-        // Draw OpenStreetMap Curbside Parking Markings:
-        //  - 'T_STALLS': Commercial/metered streets -> solid white parking lane line + white T-stall ticks + blue SDOT Pay-to-Park kiosks
-        //  - 'WHITE_LINE': Major residential collectors -> continuous solid white parking edge line (no T-ticks)
-        //  - 'UNMARKED' (local residential streets): Unmarked asphalt curb space (NO white parking lines or ticks!)
+        // Curbside Parked Cars (static T-stalls, parking lines & SDOT kiosks are baked into ChunkCache;
+        // parked cars blit via Draw.getParkedCarSprite() in 1 drawImage() call each!)
         if (this.parkedGrid && this.parkedGrid.length > 0 && Draw.car) {
             for (let r = startR; r <= endR; r++) {
                 const pRow = this.parkedGrid[r];
                 if (!pRow) continue;
                 for (let c = startC; c <= endC; c++) {
-                    const tile = this.map[r][c];
-                    const txScreen = c * TILE_SIZE - cx;
-                    const tyScreen = r * TILE_SIZE - cy;
-
-                    if (tile === 1 || tile === 2 || tile === 6 || tile === 7) {
-                        const inInter = (this._getTileInterFlags(c, r) & 2) !== 0;
-                        if (!inInter) {
-                            if (tile === 1 || tile === 6) {
-                                const vRoad = this.getVertRoadAt(c, r);
-                                const vLanes = (vRoad && vRoad.lanes) || (tile === 6 ? 4 : 2);
-                                const pMark = vRoad?.parkingMarking || (vRoad?.isCollector ? 'WHITE_LINE' : 'UNMARKED');
-                                if (!vRoad?.isBoulevard && !vRoad?.hasBusLane && vLanes < 4 && (pMark === 'T_STALLS' || pMark === 'WHITE_LINE')) {
-                                    // On 3-lane arterials (24th Ave NW, 8th Ave NW), parking bay is outside the bike lane at x + 5 & x + 115;
-                                    // On 2-lane collectors & minor arterials, parking bay line is at x + 23 & x + 97.
-                                    const lineInset = (vLanes === 3) ? 5 : 23;
-                                    const leftLineX = txScreen + lineInset;
-                                    const rightLineX = txScreen + TILE_SIZE - lineInset;
-                                    this.ctx.strokeStyle = (pMark === 'T_STALLS')
-                                        ? 'rgba(255, 255, 255, 0.52)'
-                                        : 'rgba(255, 255, 255, 0.38)';
-                                    this.ctx.lineWidth = (pMark === 'T_STALLS') ? 1.5 : 1.2;
-                                    this.ctx.beginPath();
-                                    this.ctx.moveTo(leftLineX, tyScreen);
-                                    this.ctx.lineTo(leftLineX, tyScreen + TILE_SIZE);
-                                    this.ctx.moveTo(rightLineX, tyScreen);
-                                    this.ctx.lineTo(rightLineX, tyScreen + TILE_SIZE);
-                                    if (pMark === 'T_STALLS') {
-                                        // Metered T-Stall cross-ticks every 48px
-                                        for (const tyOff of [14, 60, 106]) {
-                                            this.ctx.moveTo(leftLineX - 8, tyScreen + tyOff);
-                                            this.ctx.lineTo(leftLineX + 2, tyScreen + tyOff);
-                                            this.ctx.moveTo(rightLineX - 2, tyScreen + tyOff);
-                                            this.ctx.lineTo(rightLineX + 8, tyScreen + tyOff);
-                                        }
-                                    }
-                                    this.ctx.stroke();
-
-                                    // Blue SDOT Pay-to-Park Sidewalk Kiosk on metered commercial streets
-                                    if (pMark === 'T_STALLS' && (r + c) % 2 === 0) {
-                                        const kioskX = (vLanes === 3) ? (txScreen - 19) : (txScreen + 1);
-                                        this.ctx.fillStyle = '#1e40af';
-                                        this.ctx.fillRect(kioskX, tyScreen + 56, 3.5, 5);
-                                        this.ctx.fillStyle = '#38bdf8';
-                                        this.ctx.fillRect(kioskX + 0.5, tyScreen + 56.5, 2.5, 2);
-                                    }
-                                }
-                            } else if (tile === 2 || tile === 7) {
-                                const hRoad = this.getHorizRoadAt(c, r);
-                                const hLanes = (hRoad && hRoad.lanes) || (tile === 7 ? 4 : 2);
-                                const pMark = hRoad?.parkingMarking || (hRoad?.isCollector ? 'WHITE_LINE' : 'UNMARKED');
-                                if (!hRoad?.hasBusLane && hLanes < 4 && (pMark === 'T_STALLS' || pMark === 'WHITE_LINE')) {
-                                    const lineInset = (hLanes === 3) ? 5 : 23;
-                                    const topLineY = tyScreen + lineInset;
-                                    const botLineY = tyScreen + TILE_SIZE - lineInset;
-                                    this.ctx.strokeStyle = (pMark === 'T_STALLS')
-                                        ? 'rgba(255, 255, 255, 0.52)'
-                                        : 'rgba(255, 255, 255, 0.38)';
-                                    this.ctx.lineWidth = (pMark === 'T_STALLS') ? 1.5 : 1.2;
-                                    this.ctx.beginPath();
-                                    this.ctx.moveTo(txScreen, topLineY);
-                                    this.ctx.lineTo(txScreen + TILE_SIZE, topLineY);
-                                    this.ctx.moveTo(txScreen, botLineY);
-                                    this.ctx.lineTo(txScreen + TILE_SIZE, botLineY);
-                                    if (pMark === 'T_STALLS') {
-                                        for (const txOff of [14, 60, 106]) {
-                                            this.ctx.moveTo(txScreen + txOff, topLineY - 8);
-                                            this.ctx.lineTo(txScreen + txOff, topLineY + 2);
-                                            this.ctx.moveTo(txScreen + txOff, botLineY - 2);
-                                            this.ctx.lineTo(txScreen + txOff, botLineY + 8);
-                                        }
-                                    }
-                                    this.ctx.stroke();
-
-                                    if (pMark === 'T_STALLS' && (r + c) % 2 === 1) {
-                                        const kioskY = (hLanes === 3) ? (tyScreen - 19) : (tyScreen + 1);
-                                        this.ctx.fillStyle = '#1e40af';
-                                        this.ctx.fillRect(txScreen + 56, kioskY, 5, 3.5);
-                                        this.ctx.fillStyle = '#38bdf8';
-                                        this.ctx.fillRect(txScreen + 56.5, kioskY + 0.5, 2, 2.5);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     const cell = pRow[c];
                     if (cell && cell.length > 0) {
                         for (let k = 0; k < cell.length; k++) {
@@ -6502,10 +5562,14 @@ const Game = {
                 const spread = (ent === this.player) ? 46 : 34;
                 const farX = noseX + cosA * beamLen;
                 const farY = noseY + sinA * beamLen;
-                const grad = this.ctx.createLinearGradient(noseX, noseY, farX, farY);
-                grad.addColorStop(0, `rgba(254, 249, 195, ${beamAlpha})`);
-                grad.addColorStop(1, 'rgba(254, 249, 195, 0)');
-                this.ctx.fillStyle = grad;
+                if (lod >= 1) {
+                    this.ctx.fillStyle = `rgba(254, 249, 195, ${(beamAlpha * 0.48).toFixed(3)})`;
+                } else {
+                    const grad = this.ctx.createLinearGradient(noseX, noseY, farX, farY);
+                    grad.addColorStop(0, `rgba(254, 249, 195, ${beamAlpha})`);
+                    grad.addColorStop(1, 'rgba(254, 249, 195, 0)');
+                    this.ctx.fillStyle = grad;
+                }
                 this.ctx.beginPath();
                 this.ctx.moveTo(noseX - sinA * 7, noseY + cosA * 7);
                 this.ctx.lineTo(farX - sinA * spread, farY + cosA * spread);
@@ -6676,6 +5740,7 @@ const Game = {
                     const cell = tRow[c];
                     if (!cell) continue;
                     for (let k = 0; k < cell.length; k++) {
+                        if (lod >= 2 && (k & 1) === 1) continue;
                         const t = cell[k];
                         const tx = t.x - cx;
                         const ty = t.y - cy;
@@ -6699,7 +5764,7 @@ const Game = {
 
         // 3D Seattle Boulevard Street Trees planted in the green residential planting strips
         // (Skipped in Olympic Manor / Blue Ridge where OSM sidewalk=no preserves open Puget Sound view corridors!)
-        if (Draw.streetTree) {
+        if (Draw.streetTree && lod < 2) {
             for (let r = startR; r <= endR; r++) {
                 for (let c = startC; c <= endC; c++) {
                     const tile = this.map[r][c];

@@ -1468,6 +1468,7 @@ class Building {
         if (screenX > maxX || screenX + this.w < minX || screenY > maxY || screenY + this.h < minY) return;
 
         const isRainy = (typeof Game !== 'undefined') ? Game.isRainy : false;
+        const lod = (typeof Game !== 'undefined') ? (Game.renderLod || 0) : 0;
 
         if (this.isUrban) {
             if (this.edges && this.edges.diagInfo && this.subStructures.length > 0) {
@@ -1488,7 +1489,7 @@ class Building {
                 ctx.fillRect(screenX, screenY, this.w, this.h);
             }
 
-            if (this.officePlaza && !(this.edges && this.edges.diagInfo)) {
+            if (lod === 0 && this.officePlaza && !(this.edges && this.edges.diagInfo)) {
                 // Architectural forecourt plaza pavers & entry planters for Office / Civic buildings
                 ctx.fillStyle = isRainy ? '#475569' : '#94a3b8';
                 ctx.fillRect(screenX + 3, screenY + 3, this.w - 6, this.h - 6);
@@ -1506,7 +1507,7 @@ class Building {
                 ctx.fillRect(screenX + this.w - 15, screenY + 5, 10, 10);
             }
 
-            if (this.archStyle === 'BREWERY_INDUSTRIAL') {
+            if (lod === 0 && this.archStyle === 'BREWERY_INDUSTRIAL') {
                 ctx.fillStyle = isRainy ? '#4a3b2c' : '#785f47';
                 ctx.fillRect(screenX + 2, screenY + this.h * 0.62, this.w - 4, this.h * 0.35);
                 if (this.patioTables) {
@@ -1529,7 +1530,7 @@ class Building {
                     ctx.fill();
                     ctx.stroke();
                 }
-            } else if (this.patioTables && this.patioTables.length > 0) {
+            } else if (lod === 0 && this.patioTables && this.patioTables.length > 0) {
                 // Historic Ballard Ave NW & Market St sidewalk cafe bistro tables & umbrellas (batched)
                 ctx.fillStyle = '#78350f';
                 ctx.beginPath();
@@ -1558,7 +1559,7 @@ class Building {
             ctx.fillRect(screenX, screenY, this.w, this.h);
 
             // Terraced stone hillside retaining wall on sloped bluff/ravine lots (Olympic Manor, Sunset Hill, Golden Gardens)
-            if (this.foundationStep >= 3) {
+            if (lod === 0 && this.foundationStep >= 3) {
                 ctx.fillStyle = isRainy ? '#475569' : '#94a3b8';
                 ctx.fillRect(screenX + 2, screenY + Math.floor(this.h * 0.48), this.w - 4, 2.5);
                 ctx.fillStyle = 'rgba(15,23,42,0.32)';
@@ -1575,18 +1576,20 @@ class Building {
                 }
                 ctx.fill();
 
-                ctx.fillStyle = isRainy ? 'rgba(255,255,255,0.035)' : 'rgba(255,255,255,0.075)';
-                ctx.beginPath();
-                for (let i = 0; i < this.frontYards.length; i++) {
-                    const fy = this.frontYards[i];
-                    const fx = fy.x - camX + 1;
-                    const fyY = fy.y - camY;
-                    const fw = fy.w - 2;
-                    for (let s = 3; s < fy.h - 3; s += 6) {
-                        ctx.rect(fx, fyY + s, fw, 3);
+                if (lod === 0) {
+                    ctx.fillStyle = isRainy ? 'rgba(255,255,255,0.035)' : 'rgba(255,255,255,0.075)';
+                    ctx.beginPath();
+                    for (let i = 0; i < this.frontYards.length; i++) {
+                        const fy = this.frontYards[i];
+                        const fx = fy.x - camX + 1;
+                        const fyY = fy.y - camY;
+                        const fw = fy.w - 2;
+                        for (let s = 3; s < fy.h - 3; s += 6) {
+                            ctx.rect(fx, fyY + s, fw, 3);
+                        }
                     }
+                    ctx.fill();
                 }
-                ctx.fill();
             }
 
             // Private fenced backyards with mowed lawn stripes, wooden decks & patio umbrellas (batched)
@@ -1599,43 +1602,47 @@ class Building {
                 }
                 ctx.fill();
 
-                ctx.fillStyle = isRainy ? 'rgba(255,255,255,0.04)' : 'rgba(255,255,255,0.08)';
-                ctx.beginPath();
-                for (let i = 0; i < this.backyards.length; i++) {
-                    const by = this.backyards[i];
-                    const bx = by.x - camX + 2;
-                    const byY = by.y - camY;
-                    const bw = by.w - 4;
-                    for (let s = 4; s < by.h - 4; s += 8) {
-                        ctx.rect(bx, byY + s, bw, 4);
+                if (lod === 0) {
+                    ctx.fillStyle = isRainy ? 'rgba(255,255,255,0.04)' : 'rgba(255,255,255,0.08)';
+                    ctx.beginPath();
+                    for (let i = 0; i < this.backyards.length; i++) {
+                        const by = this.backyards[i];
+                        const bx = by.x - camX + 2;
+                        const byY = by.y - camY;
+                        const bw = by.w - 4;
+                        for (let s = 4; s < by.h - 4; s += 8) {
+                            ctx.rect(bx, byY + s, bw, 4);
+                        }
                     }
-                }
-                ctx.fill();
+                    ctx.fill();
 
-                ctx.fillStyle = isRainy ? '#5c3d24' : '#8c5832';
-                ctx.strokeStyle = 'rgba(0,0,0,0.25)';
-                ctx.lineWidth = 0.8;
-                ctx.beginPath();
-                for (let i = 0; i < this.backyards.length; i++) {
-                    const by = this.backyards[i];
-                    ctx.rect(by.deckX - camX, by.deckY - camY, by.deckW, by.deckH);
-                }
-                ctx.fill();
-                ctx.stroke();
+                    ctx.fillStyle = isRainy ? '#5c3d24' : '#8c5832';
+                    ctx.strokeStyle = 'rgba(0,0,0,0.25)';
+                    ctx.lineWidth = 0.8;
+                    ctx.beginPath();
+                    for (let i = 0; i < this.backyards.length; i++) {
+                        const by = this.backyards[i];
+                        ctx.rect(by.deckX - camX, by.deckY - camY, by.deckW, by.deckH);
+                    }
+                    ctx.fill();
+                    ctx.stroke();
 
-                for (let i = 0; i < this.backyards.length; i++) {
-                    const by = this.backyards[i];
-                    if (by.hasUmbrella) {
-                        ctx.fillStyle = by.umbrellaCol;
-                        ctx.beginPath();
-                        ctx.arc(by.deckX - camX + by.deckW / 2, by.deckY - camY + by.deckH / 2, 4.0, 0, Math.PI * 2);
-                        ctx.fill();
+                    for (let i = 0; i < this.backyards.length; i++) {
+                        const by = this.backyards[i];
+                        if (by.hasUmbrella) {
+                            ctx.fillStyle = by.umbrellaCol;
+                            ctx.beginPath();
+                            ctx.arc(by.deckX - camX + by.deckW / 2, by.deckY - camY + by.deckH / 2, 4.0, 0, Math.PI * 2);
+                            ctx.fill();
+                        }
                     }
                 }
             }
 
+            if (lod >= 2) return;
+
             // Raised cedar vegetable/flower garden beds in backyards
-            if (this.gardenBeds && this.gardenBeds.length > 0) {
+            if (lod === 0 && this.gardenBeds && this.gardenBeds.length > 0) {
                 ctx.fillStyle = '#4a2f1d';
                 ctx.beginPath();
                 for (let gb of this.gardenBeds) {
@@ -1657,7 +1664,7 @@ class Building {
             }
 
             // Cedar backyard & lot divider privacy fences
-            if (this.fenceLines.length > 0) {
+            if (lod === 0 && this.fenceLines.length > 0) {
                 ctx.strokeStyle = isRainy ? '#4e342e' : '#7c4d2b';
                 ctx.lineWidth = 1.6;
                 ctx.beginPath();
@@ -1693,7 +1700,7 @@ class Building {
             }
 
             // Seattle Recycling (Blue), Compost (Green), and Trash (Charcoal) bins by the rear alley (batched by color)
-            if (this.alleyBins && this.alleyBins.length > 0) {
+            if (lod === 0 && this.alleyBins && this.alleyBins.length > 0) {
                 ctx.fillStyle = '#2b6cb0';
                 ctx.beginPath();
                 for (let i = 0; i < this.alleyBins.length; i++) {
@@ -1718,7 +1725,7 @@ class Building {
             }
 
             // Individual front walkways from street sidewalk through front yard to each house
-            if (this.walkways && this.walkways.length > 0) {
+            if (lod === 0 && this.walkways && this.walkways.length > 0) {
                 ctx.fillStyle = isRainy ? '#718096' : '#cbd5e1';
                 ctx.beginPath();
                 for (let i = 0; i < this.walkways.length; i++) {
@@ -1729,7 +1736,7 @@ class Building {
             }
 
             // Front-yard mailboxes next to the front walkway
-            if (this.mailboxes && this.mailboxes.length > 0) {
+            if (lod === 0 && this.mailboxes && this.mailboxes.length > 0) {
                 ctx.fillStyle = '#1e293b';
                 ctx.beginPath();
                 for (let i = 0; i < this.mailboxes.length; i++) {
@@ -1740,7 +1747,7 @@ class Building {
             }
 
             // Front yard hedges or low white/cedar picket fences along the sidewalk
-            if (this.frontHedges && this.frontHedges.length > 0) {
+            if (lod === 0 && this.frontHedges && this.frontHedges.length > 0) {
                 for (let fh of this.frontHedges) {
                     if (fh.isPicket) {
                         ctx.fillStyle = isRainy ? '#cbd5e1' : '#f8fafc';
@@ -1753,7 +1760,7 @@ class Building {
             }
 
             // Wooden front porch decks with steps, Sunset Hill / Olympic Manor bluff view decks & real OSM house numbers
-            for (let sub of this.subStructures) {
+            if (lod === 0) for (let sub of this.subStructures) {
                 if (sub.isWing || sub.isGarage) continue;
                 const sx = sub.x - camX;
                 const sy = sub.y - camY;
@@ -1792,14 +1799,14 @@ class Building {
             }
 
             // Shrubs & flowers (batched paths!)
-            if (this.flowers && this.flowers.length > 0) {
+            if (lod === 0 && this.flowers && this.flowers.length > 0) {
                 for (let i = 0; i < this.flowers.length; i++) {
                     const f = this.flowers[i];
                     ctx.fillStyle = f.color;
                     ctx.fillRect(screenX + f.x - 1.6, screenY + f.y - 1.6, 3.2, 3.2);
                 }
             }
-            if (this.shrubs && this.shrubs.length > 0) {
+            if (lod === 0 && this.shrubs && this.shrubs.length > 0) {
                 ctx.fillStyle = isRainy ? '#183d2a' : '#276749';
                 ctx.beginPath();
                 for (let i = 0; i < this.shrubs.length; i++) {
@@ -1890,6 +1897,7 @@ class Building {
 
         const isNight = (typeof Game !== 'undefined' && Game.timeOfDay === 3);
         const isRainy = (typeof Game !== 'undefined' && Game.isRainy);
+        const lod = (typeof Game !== 'undefined') ? (Game.renderLod || 0) : 0;
 
         // Base corners at ground plane (z = 0), supporting diagonal street orientation (`sub.angle`)
         const bNW = localPt(-hw, -hh);
@@ -1950,21 +1958,23 @@ class Building {
 
             // 2. Horizontal siding / floor bands along the 3D wall (batched into 1 path!)
             const floors = sub.floors || 1;
-            const bands = Math.max(2, floors * 2);
             const dAx = tA.x - bA.x;
             const dAy = tA.y - bA.y;
             const dBx = tB.x - bB.x;
             const dBy = tB.y - bB.y;
-            if (bands > 1) {
-                ctx.strokeStyle = 'rgba(0,0,0,0.18)';
-                ctx.lineWidth = 0.8;
-                ctx.beginPath();
-                for (let b = 1; b < bands; b++) {
-                    const v = b / bands;
-                    ctx.moveTo(bA.x + dAx * v, bA.y + dAy * v);
-                    ctx.lineTo(bB.x + dBx * v, bB.y + dBy * v);
+            if (lod === 0) {
+                const bands = Math.max(2, floors * 2);
+                if (bands > 1) {
+                    ctx.strokeStyle = 'rgba(0,0,0,0.18)';
+                    ctx.lineWidth = 0.8;
+                    ctx.beginPath();
+                    for (let b = 1; b < bands; b++) {
+                        const v = b / bands;
+                        ctx.moveTo(bA.x + dAx * v, bA.y + dAy * v);
+                        ctx.lineTo(bB.x + dBx * v, bB.y + dBy * v);
+                    }
+                    ctx.stroke();
                 }
-                ctx.stroke();
             }
 
             // 4. Perspective-mapped windows on the 3D wall
@@ -1985,9 +1995,14 @@ class Building {
                 ctx.closePath();
             };
 
+            if (lod >= 2 && !this.isUrban) {
+                // Macro zoom-out: skip sub-pixel residential windows (keep 3D walls, roof & cast shadow)
+                return;
+            }
+
             if (sub.isGarage) {
                 // Detached backyard garage overhead sectional door on alley-facing wall
-                if (isFrontWall) {
+                if (isFrontWall && lod === 0) {
                     ctx.fillStyle = '#e2e8f0';
                     ctx.strokeStyle = '#64748b';
                     ctx.lineWidth = 0.7;
@@ -2011,7 +2026,7 @@ class Building {
                     addQuadToPath(0.08, 0.92, v0, v1);
                     ctx.fill();
                 }
-                if (cols > 1) {
+                if (lod === 0 && cols > 1) {
                     ctx.beginPath();
                     for (let r = 0; r < floors; r++) {
                         const v0 = (r + 0.18) / (floors + 0.1);
@@ -2035,28 +2050,32 @@ class Building {
                 let hasUnlit = false;
                 let hasLit = false;
 
-                ctx.fillStyle = '#0f172a';
-                ctx.beginPath();
-                for (let r = 0; r < floors; r++) {
-                    const v0 = (r + 0.25) * invFloors;
-                    const v1 = (r + 0.72) * invFloors;
-                    const rSeed = seedBase + r * 13;
-                    for (let c = 0; c < cols; c++) {
-                        if (Math.sin(rSeed + c * 29) > thresh) {
-                            hasLit = true;
-                        } else {
-                            hasUnlit = true;
-                            addQuadToPath((c + 0.22) * invCols, (c + 0.78) * invCols, v0, v1);
+                if (lod < 2) {
+                    ctx.fillStyle = '#0f172a';
+                    ctx.beginPath();
+                    for (let r = 0; r < floors; r++) {
+                        const v0 = (r + 0.25) * invFloors;
+                        const v1 = (r + 0.72) * invFloors;
+                        const rSeed = seedBase + r * 13;
+                        for (let c = 0; c < cols; c++) {
+                            if (Math.sin(rSeed + c * 29) > thresh) {
+                                hasLit = true;
+                            } else {
+                                hasUnlit = true;
+                                addQuadToPath((c + 0.22) * invCols, (c + 0.78) * invCols, v0, v1);
+                            }
                         }
                     }
-                }
-                if (hasUnlit) {
-                    ctx.fill();
-                    if (!this.isUrban) {
-                        ctx.strokeStyle = '#f8fafc';
-                        ctx.lineWidth = 0.7;
-                        ctx.stroke();
+                    if (hasUnlit) {
+                        ctx.fill();
+                        if (lod === 0 && !this.isUrban) {
+                            ctx.strokeStyle = '#f8fafc';
+                            ctx.lineWidth = 0.7;
+                            ctx.stroke();
+                        }
                     }
+                } else if (isNight) {
+                    hasLit = true;
                 }
 
                 if (hasLit) {
@@ -2073,7 +2092,7 @@ class Building {
                         }
                     }
                     ctx.fill();
-                    if (!this.isUrban) {
+                    if (lod === 0 && !this.isUrban) {
                         ctx.strokeStyle = '#f8fafc';
                         ctx.lineWidth = 0.7;
                         ctx.stroke();
